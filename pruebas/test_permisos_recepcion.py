@@ -45,7 +45,8 @@ class TestPermisosRecepcion(TestCase):
         receipt = {"id": 6, "item_id": 9, "qty_m": 2000, "approved_m": None, "line_id": None, "version": 1}
         item = {"name": "Bistec de res", "unit": "filetes"}
         db.execute.side_effect = [Cursor(row=receipt), Cursor(row=item), Cursor(), Cursor()]
-        with patch.object(inv, "receive") as receive:
+        with (patch.object(inv, "receive") as receive,
+              patch.object(inv, "business_day", return_value="2026-11-30")):
             result = gestion.act(db, RECEPCION, "gestion.receive", {
                 "id": 6, "version": 1, "received": "2", "approved": "0", "reason": "Producto dañado",
             })
@@ -55,6 +56,7 @@ class TestPermisosRecepcion(TestCase):
         self.assertEqual(update.args[1][:4], (0, 2000, "Producto dañado", None))
         self.assertIn("INSERT INTO g_incidents", incident.args[0])
         self.assertEqual(incident.args[1][0], 6)
+        self.assertEqual(incident.args[1][2], "2026-11-30")
         self.assertEqual(result["code"], "RC0006")
 
     def test_inventario_muestra_los_insumos_y_lotes_de_todas_las_areas(self):

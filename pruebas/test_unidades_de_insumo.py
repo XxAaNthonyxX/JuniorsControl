@@ -93,6 +93,7 @@ class TestUnidadesDeInsumo(TestCase):
                    "received": {"unit": "g", "value": "1500"}, "reason": "Parte rechazada"}
         with patch.object(gestion, "_one", return_value=receipt), \
              patch.object(gestion, "_item", return_value=item), \
+             patch.object(inv, "business_day", return_value="2026-11-30"), \
              patch.object(inv, "receive", return_value=3) as receive:
             db = Mock()
             gestion._receive(db, ADMIN, payload)

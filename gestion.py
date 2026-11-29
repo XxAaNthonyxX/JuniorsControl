@@ -149,7 +149,8 @@ def _receive(db, user, p):
                   version=version+1 WHERE id=?""",
                (approved, received, reason, lot_id, at, user["name"], r["id"]))
     if partial:
-        db.execute("INSERT INTO g_incidents(receipt_id,created) VALUES(?,?)", (r["id"], at))
+        db.execute("INSERT INTO g_incidents(receipt_id,created,loss_day) VALUES(?,?,?)",
+                   (r["id"], at, inv.business_day(db)))
     if r["line_id"]:
         purchase = _one(db, "SELECT purchase_id FROM g_lines WHERE id=?", r["line_id"])[0]
         _sync_purchase_receipt_state(db,purchase)
@@ -179,8 +180,8 @@ def _resolve(db, user, p):
             db.execute("""INSERT INTO g_receipts(item_id,line_id,supplier,qty_m,unit_cents,created,actor)
                           VALUES(?,?,?,?,?,?,?)""",(receipt["item_id"],receipt["line_id"],receipt["supplier"],
                           remaining,receipt["unit_cents"],at,user["name"]))
-    db.execute("UPDATE g_incidents SET decision=?,resolution=?,closed=?,closer=? WHERE id=?",
-               (admit,resolution,at,user["name"],issue["id"]))
+    db.execute("UPDATE g_incidents SET decision=?,resolution=?,closed=?,closer=?,reversal_day=? WHERE id=?",
+               (admit,resolution,at,user["name"],None if admit else inv.business_day(db),issue["id"]))
     if receipt["line_id"]:
         purchase=_one(db,"SELECT purchase_id FROM g_lines WHERE id=?",receipt["line_id"])[0]
         _sync_purchase_receipt_state(db,purchase)
@@ -264,6 +265,10 @@ def _review_waste(db, user, p):
             inv._move(db,user,lot_id,-amount,reason,ref)
             losses[lot_id] += amount
     cost = _waste_lot_cost(db, losses) if approve else None
+    if approve and cost is None:
+        if p.get("cost_cents") is None:
+            raise ValueError("Este lote carece de costo de compra. Indica el costo total de la merma para aprobarla.")
+        cost = _int(p["cost_cents"], "costo total de la merma")
     day = inv.business_day(db) if approve else None
     db.execute("DELETE FROM g_waste_lots WHERE waste_id=?", (waste["id"],))
     db.execute("UPDATE g_wastes SET status=?,reviewed_at=?,reviewer=?,cost_cents=?,expense_day=? WHERE id=?",
@@ -768,6 +773,30 @@ def _with_code(row, prefix):
     return dict(row, code=f"{prefix}{row['id']:04d}")
 
 
+def _receipt_loss_events(row):
+    expected, received, approved = row["qty_m"], row["received_m"], row["approved_m"]
+    # Las recepciones antiguas solo distinguían un rechazo completo de una diferencia parcial.
+    if received is None:
+        received = expected if approved == 0 else approved
+    rejected = min(expected, received) - approved
+    if rejected <= 0:
+        return []
+    cost = _amount(rejected, row["unit_cents"])
+    committed = 0
+    if row["purchase_expense_day"] and not row["closed"]:
+        pending = expected - approved
+        committed = _amount(pending, row["unit_cents"]) - _amount(pending - rejected, row["unit_cents"])
+    loss = dict(id=row["id"], code=inv.public("RC", row["receipt_id"]), item_name=row["item_name"],
+                supplier=row["supplier"], reason=row["reason"], reviewer=row["actor"],
+                day=row["loss_day"] or row["created"][:10], cost_cents=cost, reversal=False,
+                purchase_expense_day=row["purchase_expense_day"], committed_cents=min(cost, committed))
+    if row["decision"] == 0:
+        reversal = dict(loss, day=row["reversal_day"] or row["closed"][:10], cost_cents=-cost,
+                        reason=row["resolution"], reviewer=row["closer"], reversal=True)
+        return [loss, reversal]
+    return [loss]
+
+
 def state(db, user):
     admin = user["role"] == "admin"
     receiving = user["role"] in {"admin","recepcion","caja"}
@@ -778,6 +807,8 @@ def state(db, user):
         result["registered_days"]=[dict(r) for r in db.execute("""WITH days(day) AS (
             SELECT day FROM cash_days UNION SELECT day FROM inv_orders UNION SELECT day FROM cash_expenses
             UNION SELECT COALESCE(expense_day,LEFT(reviewed_at,10)) FROM g_wastes WHERE status=N'Aprobada'
+            UNION SELECT COALESCE(loss_day,LEFT(created,10)) FROM g_incidents
+            UNION SELECT COALESCE(reversal_day,LEFT(closed,10)) FROM g_incidents WHERE decision=0
             UNION SELECT COALESCE(s.cash_day,LEFT(o.paid_at,10)) FROM inv_sales s JOIN inv_orders o ON o.id=s.order_id
             UNION SELECT COALESCE(cash_day,LEFT(at,10)) FROM inv_returns UNION SELECT cash_day FROM sale_voids UNION SELECT cash_day FROM refund_reversals UNION SELECT CAST(? AS nvarchar(10)))
             SELECT days.day,d.opened_at,d.opened_by FROM days LEFT JOIN cash_days d ON days.day=d.day
@@ -790,6 +821,7 @@ def state(db, user):
             FROM g_wastes w JOIN inv_items i ON i.id=w.item_id
             WHERE w.status=N'Aprobada' ORDER BY day DESC,w.id DESC""")]
         result["next_cash_expense_code"]=inv.public("BL",_next_cash_expense_number(db,active_day))
+        result["receipt_losses"]=[]
     if receiving:
         for r in db.execute("""SELECT r.id,r.item_id,i.code item_code,i.name item_name,i.unit,i.display_unit,i.display_unit_milli,i.area,i.perishable,r.supplier,r.qty_m,
                 r.approved_m,r.received_m,r.reason,r.created,r.actor,r.reviewed_at,r.reviewer,r.unit_cents,r.version,
@@ -811,13 +843,19 @@ def state(db, user):
             result["receipts"].append(receipt)
         for r in db.execute("""SELECT p.id,p.receipt_id,r.item_id,k.purchase_id,COALESCE(c.purchase_day,LEFT(c.created,10)) purchase_day,
                 i.name item_name,i.unit,i.display_unit,i.display_unit_milli,r.supplier,contact.whatsapp,
-                r.qty_m,r.received_m,r.approved_m,r.reason,p.created,r.reviewer AS actor,
-                p.resolution,p.closed,p.closer,p.decision FROM g_incidents p JOIN g_receipts r ON r.id=p.receipt_id
+                r.qty_m,r.received_m,r.approved_m,r.reason,p.created,r.reviewer AS actor,r.unit_cents,p.loss_day,p.reversal_day,
+                p.resolution,p.closed,p.closer,p.decision,expense.day AS purchase_expense_day
+                FROM g_incidents p JOIN g_receipts r ON r.id=p.receipt_id
                 JOIN inv_items i ON i.id=r.item_id LEFT JOIN g_lines k ON k.id=r.line_id
                 LEFT JOIN g_purchases c ON c.id=k.purchase_id
+                LEFT JOIN cash_expenses expense ON expense.purchase_id=k.purchase_id AND expense.void_at IS NULL
                 LEFT JOIN g_supplier_contacts contact ON contact.supplier=LOWER(LTRIM(RTRIM(r.supplier)))
                 ORDER BY CASE WHEN p.closed IS NULL THEN 0 ELSE 1 END,p.id DESC"""):
             issue = _with_code(r,"INC")
+            if user["role"] in PURCHASE_ROLES:
+                result["receipt_losses"].extend(_receipt_loss_events(r))
+            for key in ("unit_cents","loss_day","reversal_day","purchase_expense_day"):
+                issue.pop(key)
             if user["role"] == "caja":
                 issue.pop("whatsapp",None)
             expected,received,approved = issue.pop("qty_m"),issue.pop("received_m"),issue.pop("approved_m")

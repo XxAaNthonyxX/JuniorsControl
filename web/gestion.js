@@ -265,10 +265,17 @@
 
   function reviewWaste(x,approve) {
     const verb=approve?"Aprobar":"Rechazar";
-    const effect=approve?"Se registrará la salida de la cantidad reservada.":"La cantidad reservada se liberará.";
     const lot=x.lot_id?" del lote "+label("LT",x.lot_id):"";
-    confirmAction(verb+" "+x.code,wasteQuantity(x)+" de "+x.item_name+lot+". "+x.reason+". "+effect,
-      "review_waste",{id:x.id,approve},verb,approve?"Merma aprobada":"Merma rechazada");
+    const summary=wasteQuantity(x)+" de "+x.item_name+lot+". "+x.reason+".";
+    if(approve){
+      modal(verb+" "+x.code,note(summary)+
+        note("El costo del lote se descontará de la ganancia de la jornada. Si el lote carece de precio, ingresa el costo de toda la cantidad descartada.")+
+        input("amount","Costo total si el lote carece de precio (S/)","number","",numberAttrs),
+        v=>run("gestion.review_waste",{id:x.id,approve,cost_cents:v.amount?cents(v.amount):null},"Merma aprobada"),verb);
+    }else{
+      confirmAction(verb+" "+x.code,summary+" La cantidad reservada se liberará.",
+        "review_waste",{id:x.id,approve},verb,"Merma rechazada");
+    }
   }
 
   pages.mermas = () => {

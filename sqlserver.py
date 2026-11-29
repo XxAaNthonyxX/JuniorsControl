@@ -238,6 +238,9 @@ def preparar(db):
             _aplicar_v25(db)
             version = 25
         if version == 25:
+            db.execute((ROOT/"sql/perdidas_recepcion_v26.sql").read_text(encoding="utf8"))
+            version = 26
+        if version == 26:
             return
         if version != 2:
             raise ValueError("Versión de esquema incompatible.")
@@ -271,3 +274,4 @@ def preparar(db):
     db.execute((ROOT/"sql/pechuga_filetes_v23.sql").read_text(encoding="utf8"))
     aplicar_areas_operativas(db)
     _aplicar_v25(db)
+    db.execute((ROOT/"sql/perdidas_recepcion_v26.sql").read_text(encoding="utf8"))

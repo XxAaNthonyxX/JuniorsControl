@@ -58,6 +58,7 @@ class TestLotesCompras(TestCase):
         with (
             patch.object(gestion,"_one",side_effect=[issue,receipt,(2,)]),
             patch.object(gestion.inv,"receive") as receive,
+            patch.object(gestion.inv,"business_day",return_value=DAY),
             patch.object(gestion,"_sync_purchase_expense") as sync,
         ):
             gestion._resolve(db,CAJA,{"id":1,"approve":False,"resolution":"Revisar las unidades restantes"})
@@ -65,6 +66,7 @@ class TestLotesCompras(TestCase):
         self.assertEqual(db.execute.call_args_list[0].args[1][:5],(5,3,"Proveedor",2000,100))
         decision=next(c.args[1] for c in db.execute.call_args_list if c.args[0].startswith("UPDATE g_incidents"))
         self.assertFalse(decision[0])
+        self.assertEqual(decision[4],DAY)
         sync.assert_called_once_with(db,2,"Caja")
 
     def test_admitted_rejection_does_not_create_a_receipt(self):
@@ -73,6 +75,21 @@ class TestLotesCompras(TestCase):
             gestion._resolve(db,CAJA,{"id":1,"approve":True,"resolution":"Daño confirmado"})
         db.execute.assert_called_once()
         self.assertTrue(db.execute.call_args.args[1][0])
+
+    def test_perdida_parcial_contabiliza_solo_rechazados_y_revierte_en_su_jornada(self):
+        receipt=dict(id=8,receipt_id=4,qty_m=5000,received_m=4000,approved_m=3000,unit_cents=250,
+                     item_name="Arroz",supplier="Proveedor",reason="Empaque dañado",actor="Recepción",
+                     loss_day=DAY,created="2026-11-26T23:00:00",reversal_day=None,decision=None,
+                     closed=None,purchase_expense_day="2026-11-26")
+        loss,=gestion._receipt_loss_events(receipt)
+        self.assertEqual((loss["code"],loss["day"],loss["cost_cents"],loss["committed_cents"]),
+                         ("RC0004",DAY,250,250))
+        self.assertEqual(gestion._receipt_loss_events(dict(receipt,received_m=3000)),[])
+        admitted,=gestion._receipt_loss_events(dict(receipt,decision=1,closed="2026-11-28T13:00:00"))
+        self.assertEqual((admitted["cost_cents"],admitted["committed_cents"]),(250,0))
+        rejected,reversal=gestion._receipt_loss_events(dict(receipt,decision=0,closed="2026-11-28T13:00:00",
+            reversal_day="2026-11-29",resolution="Verificar",closer="Caja"))
+        self.assertEqual((rejected["cost_cents"],reversal["day"],reversal["cost_cents"]),(250,"2026-11-29",-250))
 
     def test_cotizacion_insuficiente_bloquea_aprobacion_y_envio(self):
         db=Mock()

@@ -61,27 +61,40 @@ function ventasPeriodo(orders,start,end){
  const resultLabel=value=>value<0?"Pérdida":value>0?"Ganancia":"Resultado";
  const expensesFor=(start,end)=>(S.cash_expenses||[]).filter(e=>e.day>=start&&e.day<=end);
  const wasteExpensesFor=(start,end)=>(S.waste_expenses||[]).filter(e=>e.day>=start&&e.day<=end);
- const wasteCost=entries=>entries.reduce((sum,e)=>sum+(e.cost_cents??0),0);
+ const lossCost=entries=>entries.reduce((sum,e)=>sum+(e.cost_cents??0),0);
  function cashResult(net,expenses){
    const active=expenses.filter(e=>!e.void_at);
    const personal=active.filter(e=>e.kind==="Personal").reduce((sum,e)=>sum+e.cents,0);
    const market=active.filter(e=>e.kind==="Mercado").reduce((sum,e)=>sum+e.cents,0);
-   return {personal,market,expenses:personal+market,result:net-personal-market};
+   return {personal,market,result:net-personal-market};
+ }
+ function periodResult(net,start,end){
+   const count=cashResult(net,expensesFor(start,end));
+   const wastes=wasteExpensesFor(start,end);
+   const receiptEvents=S.receipt_losses||[];
+   const rejections=receiptEvents.filter(e=>e.day>=start&&e.day<=end);
+   const committed=receiptEvents.filter(e=>e.purchase_expense_day>=start&&e.purchase_expense_day<=end)
+      .reduce((sum,e)=>sum+e.committed_cents,0);
+   const wasteLoss=lossCost(wastes),receiptLoss=lossCost(rejections);
+   const losses=wasteLoss+receiptLoss;
+   return {...count,wastes,rejections,wasteLoss,receiptLoss,losses,committed,
+     adjusted:count.result+committed-losses};
  }
  async function openCashCount(start,end){
    await reload();
    const sales=ventasPeriodo(S.orders,start,end);
-   const count=cashResult(sales.net,expensesFor(start,end));
-   const losses=wasteExpensesFor(start,end);
+   const count=periodResult(sales.net,start,end);
    const amounts=[
      ["Ventas cobradas",sales.gross],["Devoluciones",-sales.refunded],["Anulaciones",-sales.voided],
      ["Ventas netas",sales.net],["Gastos de personal",-count.personal],["Gastos de mercado",-count.market],
-     ["Total de gastos",-count.expenses],
+     ["Saldo después de gastos de caja",count.result],
+     ...(count.committed?[["Rechazos ya incluidos en mercado",count.committed]]:[]),
+     ["Mermas aprobadas",-count.wasteLoss],["Rechazos de recepción (neto)",-count.receiptLoss],
    ];
    const period=start===end?displayDate(start):displayDate(start)+" al "+displayDate(end);
    modal("Arqueo de caja",`<p>${h(period)}</p>${table(["Concepto","Importe"],amounts.map(([label,value])=>[h(label),money(value)]))}
-     <div class="total"><strong>${resultLabel(count.result)}</strong><strong>${money(count.result)}</strong></div>
-     <p class="muted">Costo registrado de mermas en el período ${money(wasteCost(losses))}. ${losses.filter(e=>e.cost_cents==null).length} sin costo registrado.</p>`,null);
+     <div class="total"><strong>${resultLabel(count.adjusted)} después de pérdidas</strong><strong>${money(count.adjusted)}</strong></div>
+     <p class="muted">Pérdidas del período ${money(count.losses)}. ${count.wastes.filter(e=>e.cost_cents==null).length} mermas sin costo registrado.</p>`,null);
  }
  function setWasteCost(expense){
    modal("Registrar costo de "+expense.code,
@@ -154,11 +167,13 @@ function ventasPeriodo(orders,start,end){
    const products=r.products.map(p=>[h(p.name),fmt(p.sold),fmt(p.returned),money(p.amount)]);
    const filters=`<form id="ventas-filtro" class="actions filters">${input("desde","Desde","date",from,"required")}${input("hasta","Hasta","date",to,"required")}<button class="btn primary">Consultar</button></form>`;
    const expenses=expensesFor(from,to);
-   const count=cashResult(r.net,expenses);
-   const losses=wasteExpensesFor(from,to);
-   const lossRows=losses.map(e=>[
-     h(displayDate(e.day)),h(e.code),h(e.item_name),e.lot_id?h("LT"+String(e.lot_id).padStart(4,"0")):"—",
-     h(e.reason),e.cost_cents==null?"Sin costo registrado":money(e.cost_cents),
+   const count=periodResult(r.net,from,to);
+   const lossRows=[
+     ...count.wastes.map(e=>({...e,type:"Merma aprobada",reference:e.lot_id?"LT"+String(e.lot_id).padStart(4,"0"):"—"})),
+     ...count.rejections.map(e=>({...e,type:e.reversal?"Reversión de rechazo":"Rechazo de recepción",reference:e.supplier})),
+   ].sort((a,b)=>b.day.localeCompare(a.day)).map(e=>[
+     h(displayDate(e.day)),h(e.type),h(e.code),h(e.item_name),h(e.reference),h(e.reason),
+     e.cost_cents==null?"Sin costo registrado":money(e.cost_cents),
      e.cost_cents==null&&S.user.role==="admin"?button("Registrar costo",()=>setWasteCost(e),"link"):h(e.reviewer),
    ]);
    const outsidePurchase=(S.cash_expenses||[]).find(e=>e.purchase_id&&!e.void_at&&(e.day<from||e.day>to));
@@ -179,12 +194,12 @@ function ventasPeriodo(orders,start,end){
      async v=>{await run("gestion.cash_day",{...v,expected_day:expectedDay},"Jornada actualizada");from=S.today;to=S.today;render()}),"secondary");
    return collectionPanel()+panel("Período de caja",filters,jornada)+`<div class="metrics">${metric("Ventas cobradas",r.count)}${metric("Cobros",money(r.gross))}${metric("Devoluciones",money(r.refunded))}${metric("Anulaciones",money(r.voided))}${metric("Ingreso neto",money(r.net))}</div>`+
       (r.unlocated?`<p class="notice">El historial anterior contiene ${money(r.unlocated)} en devoluciones sin fecha registrada. El informe incluye los movimientos con fecha verificable.</p>`:"")+
-      panel("Arqueo de caja",`<div class="metrics">${metric("Ventas netas",money(r.net))}${metric("Personal",money(count.personal))}${metric("Mercado",money(count.market))}${metric(resultLabel(count.result),money(count.result))}</div>`+
+      panel("Arqueo de caja",`<div class="metrics">${metric("Ventas netas",money(r.net))}${metric("Personal",money(count.personal))}${metric("Mercado",money(count.market))}${metric("Saldo después de gastos de caja",money(count.result))}${metric("Pérdidas netas de inventario",money(count.losses))}${metric(resultLabel(count.adjusted)+" después de pérdidas",money(count.adjusted))}</div>`+
         table(["Medio de pago","Cobros"],methods.map(([m,v])=>[h(m),money(v)]),"Sin cobros"),
         button("Calcular arqueo",()=>openCashCount(from,to),"primary"))+
       panel("Gastos de caja",purchaseNotice+table(["Fecha","Boleta","Tipo","Referencia","Concepto","Importe","Responsable","Estado"],expenseRows,"Sin gastos en el período seleccionado."),button("Registrar gasto",addExpense,"primary"))+
-      panel("Gastos por merma",`<p class="muted">Costo registrado de inventario perdido ${money(wasteCost(losses))}. Las compras se contabilizan en Gastos de caja.</p>`+
-        table(["Fecha","Reporte","Insumo","Lote","Motivo","Costo","Revisión"],lossRows,"Sin mermas aprobadas en el período seleccionado."))+
+      panel("Pérdidas de inventario",`<div class="metrics">${metric("Mermas aprobadas",money(count.wasteLoss))}${metric("Rechazos de recepción (neto)",money(count.receiptLoss))}${metric("Pérdida neta",money(count.losses))}</div>`+
+        table(["Fecha","Tipo","Documento","Insumo","Lote o proveedor","Motivo","Importe","Responsable"],lossRows,"Sin pérdidas registradas en el período seleccionado."))+
       panel("Movimientos de caja",table(["Documento","Fecha de operación","Comanda","Mesa o referencia","Responsable","Importe","Acción"],records,"Sin cobros ni devoluciones en este período."),
             records.length?button("Descargar CSV",()=>downloadReport(r)):"")+
       panel("Ventas por producto",table(["Producto","Unidades cobradas","Devueltas","Importe neto"],products,"Sin productos en el período seleccionado."));

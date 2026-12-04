@@ -11,6 +11,7 @@
   const yesNo = [[0,'No'],[1,'Sí']];
   const stockQuantity=(item,value)=>formatStockQuantity(item.name,item.unit,value,item);
   const quantityLabel=(field,label)=>{field.closest('label').querySelector('span').textContent=label;};
+  const canUseManualBarStock=()=>isAdmin()||S.user.role==='area'&&S.inventory_access_areas.includes('Barra');
 
   function resetForUser() {
     const access = JSON.stringify([S.user.id, S.user.role, S.user.area]);
@@ -44,14 +45,23 @@
     const rule=S.rules.find(r=>Number(r.source_id)===Number(i.id));
     const ruleTarget=itemById(rule?.target_id);
     const targets=itemOptions(S.items.filter(item=>Number(item.id)!==Number(i.id)));
-    const fields = `<div class="field"><span id="item-code-label">Código del insumo</span><output aria-labelledby="item-code-label" class="notice">${h(suggested)}</output></div>` +
+    const cuts=(i.base_id?itemById(i.base_id):i)?.chicken_parts;
+    const fields = input('code','Código del insumo','text',suggested||'','maxlength="32"') +
       input('name','Nombre del insumo','text',i.name || '','required maxlength="100"') +
-      input('unit',i.id?'Unidad de referencia':'Unidad de medida','text',i.unit || '',i.id?'readonly':'required maxlength="20" placeholder="kg, L, und…"') +
+      input('unit',i.id?'Unidad de referencia':'Unidad de medida','text',i.unit || '','required maxlength="20" placeholder="kg, L, und…"') +
+      (i.id?button('Cambiar unidad de trabajo',()=>formItemUnit(i),'secondary'):'') +
+      (cuts?`<div class="field"><span>Subdivisión de pollo cocido</span>
+        <small class="sub">Pecho ${fmt(cuts.pecho)} · Pierna ${fmt(cuts.pierna)} cuartos disponibles</small>
+        ${button('Ver y separar cortes por lote',()=>{document.querySelector('#dialog').close();openItem(i)},'secondary')}
+        ${button('Registrar entrada por cortes',()=>formChickenEntry(itemById(i.base_id)||i),'secondary')}</div>`:'') +
+      select('weighing','Registro de peso',[['unweighed','Sin pesar'],['weighed','Con peso']],i.default_piece_grams?'weighed':'unweighed') +
+      '<div data-item-weight hidden>' + input('default_piece_grams','Peso habitual por unidad (g)','number',i.default_piece_grams??'',
+        'min="1" max="1000000" step="1"') + '<small class="sub">Es una referencia. Puedes indicar otro peso al comprar o clasificar las piezas del lote.</small></div>' +
       itemAreaField(i.area) + sharedAreaNotice(i) +
       input('min_qty','Cantidad mínima','number',stockInputValue(i.name,i.unit,i.min_qty ?? 0,i),'required min="0"') +
       input('warn_days','Avisar días antes de vencer','number',i.warn_days ?? 3,'required min="0" max="3650" step="1"') +
-      select('perishable','¿Requiere vencimiento?',yesNo,i.perishable ?? 1) +
-      select('transformable','¿Se transforma en otro insumo?',yesNo,i.transformable ?? 0) +
+      select('perishable','¿Requiere vencimiento?',yesNo,Number(i.perishable ?? 1)) +
+      select('transformable','¿Se transforma en otro insumo?',yesNo,Number(i.transformable ?? 0)) +
       select('target_id','Producto resultante de la transformación',[['','Seleccionar insumo resultante'],...targets],rule?.target_id || '') +
       input('source_qty','Cantidad de materia prima por preparación','number',stockInputValue(i.name,i.unit,rule?.source_qty ?? null,i),'required') +
       input('target_qty','Cantidad de producto resultante','number',stockInputValue(ruleTarget?.name,ruleTarget?.unit,rule?.target_qty ?? null,ruleTarget),'required') +
@@ -64,10 +74,8 @@
     const dialog=modal(i.id ? `Editar ${i.code}` : 'Nuevo insumo',fields,
       async values=>{
         if(i.id)values.id=i.id;
-        delete values.code;
         values.min_qty=stockQuantityPayload(values.name,values.unit,values.min_qty,{...i,unit:values.unit},i.min_qty);
         if(values.target_id){
-          values.transformable=1;
           const target=itemById(values.target_id);
           values.source_qty=stockQuantityPayload(values.name,values.unit,values.source_qty,{...i,unit:values.unit},Number(values.target_id)===rule?.target_id?rule.source_qty:null);
           values.target_qty=stockQuantityPayload(target.name,target.unit,values.target_qty,target,Number(values.target_id)===rule?.target_id?rule.target_qty:null);
@@ -78,12 +86,20 @@
     const form=dialog.querySelector('form');
     const update=()=>{
       const values=Object.fromEntries(new FormData(form));
-      const execute=values.transform_now==='1';
+      const weighed=values.weighing==='weighed';
+      const weight=form.elements.namedItem('default_piece_grams');
+      form.querySelector('[data-item-weight]').hidden=!weighed;
+      weight.disabled=!weighed;
+      weight.required=weighed;
+      const enabled=values.transformable==='1';
+      for(const name of ['target_id','transform_now'])form.elements.namedItem(name).disabled=!enabled;
+      const execute=enabled&&form.elements.namedItem('transform_now').value==='1';
+      for(const name of ['transform_qty','transform_expiry'])form.elements.namedItem(name).disabled=!execute;
       dialog.querySelector('#inv-transform-now').hidden=!execute;
       dialog.querySelector('#inv-transform-now').style.display=execute?'grid':'none';
       form.querySelector('button.primary').textContent=execute?'Guardar y transformar':'Guardar';
-      const target=itemById(values.target_id);
-      const sameTarget=Number(values.target_id)===Number(rule?.target_id);
+      const target=enabled?itemById(form.elements.namedItem('target_id').value):null;
+      const sameTarget=target?.id===rule?.target_id&&!!rule;
       const source={...i,unit:values.unit};
       const sourceUnit=stockMeasure(values.name,values.unit,i).unit;
       const targetUnit=stockMeasure(target?.name,target?.unit,target).unit;
@@ -113,12 +129,13 @@
   }
   function formItemUnit(i) {
     const measure=stockMeasure(i.name,i.unit,i);
+    const grams=recipeGramFactor(i);
     const fields=input('display_unit','Nombre de la nueva unidad','text',measure.unit,'required maxlength="20"')+
-      input('base_per_unit',`Cantidad de ${i.unit} por cada unidad nueva`,'number',1/measure.factor,
-        'required min="0.001" step="0.001" max="1000000"')+
-      `<p class="muted">Si una porción equivale a 500 g y la unidad de referencia es kg, ingresa 0,5.</p>`;
+      input('base_per_unit',grams?'Peso de cada unidad (g)':`Cantidad de ${i.unit} por cada unidad nueva`,'number',grams?Math.round(grams/measure.factor):1/measure.factor,
+        grams?'required min="1" step="1"':'required min="0.001" step="0.001" max="1000000"');
     modal(`Cambiar unidad · ${i.code} · ${i.name}`,fields,values=>
-      run('inv.item_unit',{...values,id:i.id,expected_unit_milli:i.display_unit_milli||0},'Unidad actualizada'));
+      run('inv.item_unit',{...values,base_per_unit:grams?Number(values.base_per_unit)/grams:values.base_per_unit,
+        id:i.id,expected_unit_milli:i.display_unit_milli||0},'Unidad actualizada'));
   }
   function formUse(i) {
     const step=itemQuantityStep(i.name,i);
@@ -126,30 +143,68 @@
     const available=stockUsableValue(i.name,i.unit,i.available,i);
     const field = input('qty',`Cantidad a consumir (${unit})`,'number','',`required min="${step}" step="${step}" max="${available}"`) +
       input('reason','Motivo del consumo','text','','required maxlength="300" placeholder="Actividad del área"');
-    modal(`Consumo de ${i.name}`,field,values => run('inv.use',{
+    modal(i.manual_bar_stock?`Descontar stock · ${i.name}`:`Consumo de ${i.name}`,field,values => run('inv.use',{
       ...values,item_id:i.id,qty:stockQuantityPayload(i.name,i.unit,values.qty,i)
-    },'Consumo registrado'),'Registrar salida');
+    },'Salida de inventario registrada'),'Registrar salida');
+  }
+  const chickenCutLabels={pecho:'Pecho',pierna:'Pierna'};
+  function formChickenEntry(i) {
+    const attrs='required min="0" step="1"';
+    modal('Registrar entrada por cortes · '+i.name,
+      input('pecho','Cuartos de pecho','number',0,attrs)+
+      input('pierna','Cuartos de pierna','number',0,attrs)+
+      input('expiry','Vencimiento del lote','date','',i.perishable?'required':''),
+      values=>run('inv.receive_chicken_cuts',{...values,item_id:i.id},'Cuartos ingresados al mismo insumo'),
+      'Registrar entrada');
+  }
+  function classifyChicken(lot) {
+    const field=`min="0" max="${Math.floor(lot.available)}" step="1" required`;
+    modal(`Separar cortes · ${lot.code}`,
+      `<p>Cuartos libres en este lote: <b>${fmt(lot.available)}</b>.</p>`+
+      input('pecho','Cuartos de pecho','number',0,field)+input('pierna','Cuartos de pierna','number',0,field),
+      values=>run('inv.split_chicken_lot',{...values,lot_id:lot.id},'Cortes registrados en el mismo insumo.'),'Registrar cortes');
+  }
+  function classifyWeight(lot,i) {
+    modal(`Clasificar piezas · ${lot.code}`,
+      `<p>Peso libre en el lote: <b>${fmt(lot.available*recipeGramFactor(i))} g</b>.</p>`+
+      input('grams','Peso por pieza (g)','number','','min="1" step="1" required')+
+      input('count','Cantidad de piezas de ese peso','number','','min="1" step="1" required'),
+      values=>run('inv.classify_piece_weight',{...values,lot_id:lot.id},'Piezas registradas por peso'),'Clasificar piezas');
+  }
+  function openItem(i) {
+    detail=i.id;refreshPanel();document.getElementById('inventory-detail')?.scrollIntoView({block:'nearest'});
   }
   function lotsPanel(i) {
     const source=itemById(i.base_id)||i;
     const lots = S.lots.filter(l => Number(l.item_id) === Number(source.id));
-    const lotRows = lots.map(l => [h(l.code),h(l.expiry || 'Sin vencimiento'),h(stockQuantity(source,l.reserved)),h(stockQuantity(source,l.available))]);
-    const canConsume = isAdmin() || (['area','atencion','recepcion'].includes(S.user.role) &&
-      S.inventory_access_areas.includes(i.area));
-    const actions = (canConsume && stockInputValue(i.name,i.unit,i.available,i)>=itemQuantityStep(i.name,i) ? button('Registrar consumo',()=>formUse(i),'primary') : '') +
-      (isAdmin() ? button('Editar insumo',()=>formItem(i)) : '') + button('Cerrar',()=>{ detail=null; refreshPanel(); });
+    const parts=source.chicken_parts;
+    const canSplit=parts&&(isAdmin()||S.user.role==='area'&&S.inventory_access_areas.includes(source.area));
+    const weight=recipeGramFactor(source);
+    const canWeigh=weight&&(isAdmin()||S.user.role==='area'&&S.inventory_access_areas.includes(source.area));
+    const lotRows = lots.map(l => [h(l.code)+(l.source_lot_id?`<small class="sub">Del lote LT${String(l.source_lot_id).padStart(4,'0')}</small>`:''),
+      ...(parts?[h(chickenCutLabels[l.chicken_cut]||'Sin clasificar')]:[]),h(l.expiry || 'Sin vencimiento'),h(stockQuantity(source,l.reserved)),h(stockQuantity(source,l.available)),
+      ...(weight?[l.piece_milli?`${fmt(Math.floor(Math.round(l.available*1000)/l.piece_milli))} piezas de ${fmt(l.piece_milli*weight/1000)} g`:`${fmt(l.available*weight)} g sin clasificar`]:[]),
+      ...(canWeigh?[!l.piece_milli&&l.available>0?button('Clasificar piezas',()=>classifyWeight(l,source),'secondary'):'']:[]),
+      ...(canSplit?[!l.chicken_cut&&l.available>=1&&(!l.expiry||l.expiry>=(S.calendar_today||S.today))?button('Separar cortes',()=>classifyChicken(l),'secondary'):'']:[])]);
+    const canConsume = i.manual_bar_stock?canUseManualBarStock():isAdmin()||
+      ['area','atencion','recepcion'].includes(S.user.role)&&S.inventory_access_areas.includes(i.area);
+    const actions = (canConsume && stockInputValue(i.name,i.unit,i.available,i)>=itemQuantityStep(i.name,i) ? button(i.manual_bar_stock?'Descontar stock':'Registrar consumo',()=>formUse(i),'primary') : '') +
+      (isAdmin() ? button('Editar insumo',()=>formItem(i))+(parts?button('Registrar entrada por cortes',()=>formChickenEntry(source),'primary'):'') : '') +
+      button('Cerrar',()=>{ detail=null; refreshPanel(); });
     return panel(`Lotes de ${source.name}`,
-      table(['Lote','Vencimiento','Reservado','Disponible'],lotRows,'Este insumo aún no tiene lotes con existencias.'),actions);
+      (parts?`<p>Cuartos disponibles · Pecho <b>${fmt(parts.pecho)}</b> · Pierna <b>${fmt(parts.pierna)}</b> · Sin clasificar <b>${fmt(source.available-parts.pecho-parts.pierna)}</b></p>`:'')+
+      table(['Lote',...(parts?['Corte']:[]),'Vencimiento','Reservado','Disponible',...(weight?['Piezas por peso']:[]),...(canWeigh?['Clasificar']:[]),...(canSplit?['Acción']:[])],lotRows,'Este insumo aún no tiene lotes con existencias.'),actions);
   }
   function stockTable() {
     const rows = S.items.filter(i=>(!area || i.area===area) &&
       (!selectedItem || String(i.id)===selectedItem)).map(i=>[
-        h(i.code),`<strong>${h(i.name)}</strong>${i.base_id?`<small class="sub">${i.factor} cuartos por unidad<br>Stock compartido con ${h(i.base_code)} · ${fmt(i.available_portions)} cuartos disponibles</small>`:""}`,
+        h(i.code),`${i.chicken_parts||i.base_id||i.manual_bar_stock?button(i.name,()=>openItem(i),'link'):`<strong>${h(i.name)}</strong>`}${i.base_id?`<small class="sub">${i.factor} cuartos por unidad<br>Stock compartido con ${h(i.base_code)} · ${fmt(i.available_portions)} cuartos disponibles</small>`:""}${i.manual_bar_stock?'<small class="sub">Tragos · Stock manual</small>':''}`,
         h(i.area),h(i.base_id?formatStockQuantity('Pollo cocido','cuartos',i.reserved*i.factor):stockQuantity(i,i.reserved)),
-        `<strong>${h(stockQuantity(i,i.available))}</strong>`,
+        `<strong>${h(i.piece_stock?`${fmt(i.available*recipeGramFactor(i))} g`:stockQuantity(i,i.available))}</strong>${i.piece_stock?Object.entries(i.piece_stock).map(([size,count])=>`<small class="sub">${fmt(count)} piezas de ${fmt(Number(size)*recipeGramFactor(i)/1000)} g</small>`).join(''):''}`,
         badge(stockUsableValue(i.name,i.unit,i.available,i)===0 ? 'Agotado' : i.available<=i.min_qty ? 'Stock bajo' : 'Disponible'),
-        (isAdmin()?button('Editar',()=>formItem(i),'secondary')+button('Cambiar área',()=>formItemArea(i),'secondary')+
-          button('Cambiar unidad',()=>formItemUnit(i),'secondary'):'')+button('Ver lotes',()=>{ detail=i.id; refreshPanel(); document.getElementById('inventory-detail')?.scrollIntoView({block:'nearest'}); })
+        (isAdmin()?button('Editar',()=>formItem(i),'secondary')+(i.manual_bar_stock?'':button('Cambiar área',()=>formItemArea(i),'secondary'))+
+          button('Cambiar unidad',()=>formItemUnit(i),'secondary'):'')+button('Ver lotes',()=>openItem(i))+
+          (i.manual_bar_stock&&i.available>0&&canUseManualBarStock()?button('Descontar stock',()=>formUse(i),'secondary'):'')
       ]);
     return table(['Código','Insumo','Área','Reservado','Disponible','Estado','Acciones'],rows,'No hay insumos que coincidan con los filtros.');
   }
@@ -165,66 +220,123 @@
       (selected ? '<div id="inventory-detail">'+lotsPanel(selected)+'</div>' : '');
   }
 
+  function recipeGramFactor(ingredient) {
+    const unit=String(ingredient?.unit||'').trim().toLowerCase();
+    if(potatoStep(ingredient?.name,unit))return 0;
+    if(['kg','kgs','kilo','kilos','kilogramo','kilogramos'].includes(unit))return 1000;
+    if(['g','gramo','gramos'].includes(unit))return 1;
+    return 0;
+  }
   function recipeRow(line={}) {
     const ingredient=itemById(line.item_id);
-    const unit=stockMeasure(ingredient?.name,ingredient?.unit,ingredient).unit;
-    const value=stockInputValue(ingredient?.name,ingredient?.unit,line.qty,ingredient);
-    const step=quantityInputStep(ingredient?.name,ingredient,value||null);
+    const grams=recipeGramFactor(ingredient);
+    const defaultPiece=grams&&ingredient?.default_piece_grams?Math.round(ingredient.default_piece_grams*1000/grams):0;
+    const sizes=grams?[...new Set([defaultPiece,...(ingredient?.piece_sizes||[])].filter(Boolean))]:[];
+    const originalGrams=grams&&line.qty!=null?Number((line.qty*grams).toFixed(3)):'';
+    const choice=sizes.includes(line.piece_milli)?line.piece_milli:sizes[0];
+    const unit=grams?(choice?'piezas':'g'):stockMeasure(ingredient?.name,ingredient?.unit,ingredient).unit;
+    const value=choice?(line.qty!=null?Math.max(1,Math.round(line.qty*1000/(line.piece_milli||ingredient.display_unit_milli||choice))):1):
+      grams?originalGrams:stockInputValue(ingredient?.name,ingredient?.unit,line.qty,ingredient);
+    const step=grams?(Number.isInteger(Number(value))?1:'any'):quantityInputStep(ingredient?.name,ingredient,value||null);
+    const choices=sizes.length?`<label class="field">Peso por pieza (Inventario)<select data-inventory-weight>
+      ${sizes.map(size=>option(size,`${fmt(size*grams/1000)} g${size===defaultPiece?' · habitual':''}`,choice)).join('')}</select></label>`:'';
     return `<div class="grid2" data-recipe-line data-previous-item="${h(line.item_id)}" data-previous-qty="${h(value)}" data-previous-base="${h(line.qty)}" style="align-items:end;margin:8px 0;grid-template-columns:minmax(0,2fr) minmax(82px,1fr) auto">
-      <label class="field">Insumo<select data-recipe-item required>${option('','Seleccionar',line.item_id)}${itemOptions(S.items).map(([v,label])=>option(v,label,line.item_id)).join('')}</select></label>
-      <label class="field"><span>Cantidad${unit?' ('+h(unit)+')':''}</span><input data-recipe-qty type="number" required min="${step==="any"?0:step}" step="${step}" value="${h(value)}"></label>
+      <div><label class="field">Insumo<select data-recipe-item required>${option('','Seleccionar',line.item_id)}${itemOptions(S.items.filter(i=>!i.manual_bar_stock)).map(([v,label])=>option(v,label,line.item_id)).join('')}</select></label>${choices}</div>
+      <div><label class="field"><span>Cantidad${unit?' ('+h(unit)+')':''}</span><input data-recipe-qty type="number" required min="${step==="any"?0:step}" step="${step}" value="${h(value)}"></label>
+      ${grams&&!sizes.length?`<label><input type="checkbox" data-exact-weight ${line.piece_milli?'checked':''}> Exigir una pieza de ese peso</label>`:''}</div>
       <button type="button" class="btn secondary" data-recipe-remove aria-label="Quitar insumo">Quitar</button></div>`;
   }
   function formProduct(prod={}) {
     const presets=(S.portion_groups||[]).map(group=>[ [1,0.5,'¼ pollo'],[2,1.5,'½ pollo'],[4,3,'1 pollo'] ].map(([portions,potato,label])=>button(label,()=>{
       const rows=document.querySelector('#inv-recipe-rows');
-      const existing=Array.from(rows.querySelectorAll('[data-recipe-line]'),row=>{
+      for(const row of rows.querySelectorAll('[data-recipe-line]')){
         const id=Number(row.querySelector('[data-recipe-item]').value);
-        const ingredient=itemById(id);
-        const factor=stockMeasure(ingredient?.name,ingredient?.unit,ingredient).factor;
-        const value=row.querySelector('[data-recipe-qty]').value;
-        return {item_id:id,qty:value===''?'':String(id)===row.dataset.previousItem&&value===row.dataset.previousQty?Number(row.dataset.previousBase):Number(value)/factor};
-      });
-      const recipe=existing.filter(r=>r.item_id&&r.item_id!==group.base_id&&r.item_id!==group.potato_id);
-      recipe.push({item_id:group.base_id,qty:portions},{item_id:group.potato_id,qty:potato});
-      rows.innerHTML=recipe.map(recipeRow).join('');
+        if(!id||id===group.base_id||id===group.potato_id)row.remove();
+      }
+      rows.insertAdjacentHTML('beforeend',recipeRow({item_id:group.base_id,qty:portions})+recipeRow({item_id:group.potato_id,qty:potato}));
     })).join('')).join('');
     const fields = input('name','Nombre del producto','text',prod.name || '','required maxlength="100"') +
       input('category','Categoría','text',prod.category || '','required list="categorias-carta" maxlength="120"') +
       `<datalist id="categorias-carta">${(S.menu_categories||[]).map(c=>`<option value="${h(c)}"></option>`).join('')}</datalist>` +
       input('price','Precio de venta (S/)','number',prod.price ?? '','min="0.01" step="0.01" required') +
-      select('prep_area','Área responsable de preparación',[['','Según la categoría'],...asOptions(S.preparation_areas)],prod.prep_area||'') +
-      `<div class="full"><strong>Insumos por unidad vendida</strong><div class="actions">${presets}</div><div id="inv-recipe-rows">${(prod.recipe || [{}]).map(recipeRow).join('')}</div>
-        <button type="button" class="btn secondary" data-recipe-add>Agregar insumo</button></div>`;
+      select('delivery_method','Forma de entrega',[['auto','Automática según el producto'],['direct','Entrega directa por el mesero (Barra)']],prod.direct_delivery?'direct':'auto') +
+      `<fieldset data-manual-drink class="full"><legend>Stock manual de Barra</legend>
+        ${select('manual_stock_item_id','Insumo de Barra',[['','Seleccionar insumo'],...itemOptions(S.items.filter(i=>i.area==='Barra'))],prod.manual_stock_item_id)}
+        <p class="muted">Administración y Barra registran las salidas en Inventario. El cobro registra el importe en Caja.</p></fieldset>
+      <fieldset data-auto-stock class="full"><legend>Insumos por unidad vendida</legend>
+        ${select('prep_area','Área responsable',[['','Según la categoría'],...asOptions(S.preparation_areas)],prod.prep_area||'')}
+        <div class="actions">${presets}</div><div id="inv-recipe-rows">${(prod.recipe?.length?prod.recipe:[{}]).map(recipeRow).join('')}</div>
+        <button type="button" class="btn secondary" data-recipe-add>Agregar insumo</button></fieldset>`;
     const dialog=modal(prod.id ? `Editar ${prod.code}` : 'Nuevo producto de carta',fields, values=>{
+      if(values.manual_stock_item_id){
+        return run('inv.product',{...values,recipe:[],...(prod.id?{id:prod.id}:{})},'Trago guardado');
+      }
       const recipe=Array.from(document.querySelectorAll('#inv-recipe-rows [data-recipe-line]'),row=>{
         const id=row.querySelector('[data-recipe-item]').value;
         const ingredient=itemById(id);
-        return {item_id:id,qty:stockQuantityPayload(ingredient?.name,ingredient?.unit,row.querySelector('[data-recipe-qty]').value,ingredient,
-          id===row.dataset.previousItem?Number(row.dataset.previousBase):null)};
+        const value=row.querySelector('[data-recipe-qty]').value;
+        const same=id===row.dataset.previousItem;
+        const piece=row.querySelector('[data-inventory-weight]')?.value;
+        if(piece)return {item_id:id,qty:{inventory_piece:piece,count:value}};
+        if(recipeGramFactor(ingredient)){
+          const exact_weight=!!row.querySelector('[data-exact-weight]')?.checked;
+          return {item_id:id,exact_weight,qty:!exact_weight&&same&&value===row.dataset.previousQty?Number(row.dataset.previousBase):{grams:value}};
+        }
+        return {item_id:id,qty:stockQuantityPayload(ingredient?.name,ingredient?.unit,value,ingredient,same?Number(row.dataset.previousBase):null)};
       });
       return run('inv.product',{...values,recipe,...(prod.id ? {id:prod.id} : {})},'Producto y receta guardados');
     });
-    dialog.querySelector('form').addEventListener('input',event=>{
+    const form=dialog.querySelector('form');
+    const manual=form.querySelector('[data-manual-drink]'),automatic=form.querySelector('[data-auto-stock]');
+    const updateStockControls=()=>{
+      const isDrink=form.elements.category.value.trim().toLowerCase()==='tragos';
+      manual.hidden=manual.disabled=!isDrink;
+      automatic.hidden=automatic.disabled=isDrink;
+      manual.style.display=isDrink?'':'none';
+      automatic.style.display=isDrink?'none':'';
+      form.elements.manual_stock_item_id.required=isDrink;
+    };
+    form.elements.category.addEventListener('input',updateStockControls);
+    updateStockControls();
+    form.addEventListener('input',event=>{
       const row=event.target.closest('[data-recipe-line]');
       if(!row)return;
       const selected=row.querySelector('[data-recipe-item]').value;
+      if(event.target.matches('[data-recipe-item]')){
+        const index=Array.from(row.parentElement.children).indexOf(row);
+        const parent=row.parentElement;
+        row.outerHTML=recipeRow({item_id:Number(selected)||null});
+        parent.children[index].querySelector('[data-inventory-weight], [data-recipe-qty]').focus();
+        return;
+      }
       const ingredient=itemById(selected);
       const field=row.querySelector('[data-recipe-qty]');
-      const unit=stockMeasure(ingredient?.name,ingredient?.unit,ingredient).unit;
-      quantityLabel(field,unit?`Cantidad (${unit})`:'Cantidad');
+      const grams=recipeGramFactor(ingredient);
+      if(row.querySelector('[data-inventory-weight]'))return;
+      if(grams){
+        field.step=selected===row.dataset.previousItem&&field.value===row.dataset.previousQty&&!Number.isInteger(Number(field.value))?'any':'1';
+        field.min=field.step==='any'?'0':'1';
+        return;
+      }
       setItemQuantityStep(field,ingredient?.name,false,
         selected===row.dataset.previousItem?row.dataset.previousQty:null,ingredient);
     });
   }
   function productPanel() {
+    const openProducts=new Set(S.orders.filter(o=>["Reservado","Por revisar"].includes(o.status))
+      .flatMap(o=>o.lines.map(line=>line.product_id)));
     const rows=S.products.map(p=>[
-      `<strong>${h(p.name)}</strong><br><small class="muted">${h(p.code)}</small>`,h(p.category),h(p.prep_area),cash(p.price),
-      (p.recipe || []).map(row=>{const i=itemById(row.item_id); return i ? `${h(i.name)} · ${h(stockQuantity(i,row.qty))}` : '';}).filter(Boolean).join('<br>'),
-      fmt(p.available),button('Editar',()=>formProduct(p))
+      `<strong>${h(p.name)}</strong><br><small class="muted">${h(p.code)}</small>`,h(p.category),h(p.prep_area)+(p.direct_delivery?'<small class="sub">Entrega el mesero</small>':''),cash(p.price),
+      p.manual_stock_item_id?h(itemById(p.manual_stock_item_id)?.name||'Insumo de Barra'):(p.recipe || []).map(row=>{const i=itemById(row.item_id);const grams=recipeGramFactor(i);
+        return i?`${h(i.name)} · ${h(grams?`${fmt(row.qty*grams)} g`:stockQuantity(i,row.qty))}`:'';}).filter(Boolean).join('<br>'),
+      p.manual_stock_item_id?'Stock manual':fmt(p.available),button('Editar',()=>formProduct(p))+
+        (openProducts.has(p.id)||p.variants?.some(variant=>openProducts.has(variant.id))
+          ?'<small class="sub">En una comanda abierta</small>':button('Eliminar de la carta',()=>modal(
+        'Eliminar '+p.name,'<p>El producto dejará de aparecer en la Carta. Sus ventas quedarán en el historial.</p>',
+        ()=>run('inv.archive_product',{id:p.id},'Producto eliminado de la carta'),'Eliminar producto'),'danger'))
     ]);
     const create=S.items.length ? button('Nuevo producto',()=>formProduct(),'primary') : button('Registrar primer insumo',()=>formItem(),'primary');
-    return panel('Carta y recetas',table(['Producto','Sección','Área de preparación','Precio','Receta por unidad','Porciones posibles','Acción'],rows,'La carta está vacía. Registra insumos para crear una receta.'),create);
+    return panel('Carta y recetas',table(['Producto','Sección','Área','Precio','Receta por unidad','Porciones posibles','Acción'],rows,'La carta está vacía. Registra insumos para crear una receta.'),create);
   }
   function categoryForm(previous){
     modal(previous?"Renombrar categoría":"Nueva categoría",input("name","Nombre","text",previous||"","required maxlength=120"),
@@ -233,7 +345,7 @@
   pages.carta=()=>{
     if(S.user.role==="area")return panel(S.areas.length?"Productos de "+S.areas[0]:"Productos asignados",table(["Producto","Categoría"],
       (S.area_menu||[]).map(p=>[h(p.name),h(p.category)]),"Todavía no hay productos asignados a esta área."));
-    return productPanel()+panel("Categorías",table(["Categoría","Acción"],S.menu_categories.map(c=>[h(c),button("Renombrar",()=>categoryForm(c),"link")])),
+    return productPanel()+panel("Categorías",table(["Categoría","Acción"],S.menu_categories.map(c=>[h(c),c==="Tragos"?"Stock manual de Barra":button("Renombrar",()=>categoryForm(c),"link")])),
       button("Nueva categoría",()=>categoryForm(""),"primary"));
   };
   function formPortions() {

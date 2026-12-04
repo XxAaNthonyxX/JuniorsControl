@@ -35,6 +35,14 @@ def run():
         inv.receive(db,ADMIN,1,50000,inv.today(),"QA","")
         rule=db.execute("SELECT id FROM inv_rules WHERE source_id=1 AND target_id=?",(whole_id,)).fetchone()[0]
     action("inv.transform",dict(rule_id=rule,qty=50))
+    snapshot_before=snapshot()
+    products={p["id"]:p for p in snapshot_before["products"]}
+    quarter={p["chicken_cut"]:p["id"] for p in products[1]["variants"]}
+    half={p["chicken_cut"]:p["id"] for p in products[2]["variants"]}
+    lot=next(l for l in snapshot_before["lots"] if l["item_id"]==2 and not l["chicken_cut"])
+    action("inv.split_chicken_lot",dict(lot_id=lot["id"],pecho=1,pierna=1))
+    base=next(i for i in snapshot()["items"] if i["id"]==2)
+    assert base["chicken_parts"]=={"pecho":101,"pierna":101},base["chicken_parts"]
 
     def amounts():
         items={i["id"]:i for i in snapshot()["items"]}
@@ -58,22 +66,23 @@ def run():
         return current()
 
     assert amounts()==(236,118,59,32)
-    for expected in ((235,118,59,31.5),(234,117,59,31),(233,117,59,30.5),(232,116,58,30)):
-        sell(1)
+    for cut,expected in zip(("pecho","pierna","pecho","pierna"),
+                            ((235,118,59,31.5),(234,117,59,31),(233,117,59,30.5),(232,116,58,30))):
+        sell(quarter[cut])
         assert amounts()==expected,amounts()
-    sell(2)
+    sell(half["mixto"])
     assert amounts()==(230,115,58,28.5)
-    sell(1,1,2)
+    sell(quarter["pecho"],quarter["pierna"],half["mixto"])
     assert amounts()==(226,113,57,26)
     sale=sell(whole)
     assert amounts()==(222,111,56,23)
     action("pedidos.refund",dict(id=sale["id"],version=sale["version"],product_id=whole,qty=1,reason="QA",restock=[2,3]))
     assert amounts()==(226,113,57,26)
-    sale=sell(1)
+    sale=sell(quarter["pecho"])
     before=amounts()
-    action("pedidos.refund",dict(id=sale["id"],version=sale["version"],product_id=1,qty=1,reason="QA",restock=[]))
+    action("pedidos.refund",dict(id=sale["id"],version=sale["version"],product_id=quarter["pecho"],qty=1,reason="QA",restock=[]))
     assert amounts()==before
-    saved=action("pedidos.save",dict(table_number=1,lines=[dict(detail_no=1,product_id=2,qty=1)]))
+    saved=action("pedidos.save",dict(table_number=1,lines=[dict(detail_no=1,product_id=half["pierna"],qty=1)]))
     o=next(o for o in snapshot()["orders"] if o["id"]==saved["id"])
     action("pedidos.cancel",dict(id=o["id"],version=o["version"]))
     assert amounts()==before

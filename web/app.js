@@ -1,10 +1,11 @@
 
 "use strict";
 var S = {user:null}, pages = {};
-const roleNames = {admin:"Administración",caja:"Caja",atencion:"Atención",area:"Encargado de área",recepcion:"Recepción"};
+const roleNames = {admin:"Administración",caja:"Caja",atencion:"Atención",area:"Encargado de área",recepcion:"Recepción",proveedor:"Proveedor"};
 const nav = [
+  ["catalogo-proveedor","Mi catálogo","basket","PROVEEDOR",["proveedor"],"Mi catálogo","Registra los insumos que vendes y actualiza sus precios."],
   ["atencion","Atención","grid","OPERACIÓN",["admin","caja","atencion"],"Sala y pedidos","Selecciona los productos para armar una comanda."],
-  ["preparacion","Preparación y entregas","plate","",["admin","area"],"Pedidos en preparación","Consulta solamente los pedidos de tu área y marca su avance."],
+  ["preparacion","Preparación y entregas","plate","",["admin","area"],"Pedidos en preparación","Consulta la cola de preparación y marca los detalles entregados."],
   ["comandas","Comandas","receipt","",["admin","caja","atencion"],"Comandas","Consulta las comandas y los productos de cada mesa."],
   ["solicitudes","Solicitudes y devoluciones","receipt","",["admin","caja","atencion"],"Solicitudes y devoluciones","Consulta el estado de las anulaciones y devoluciones."],
   ["carta","Carta y categorías","plate","",["admin","area"],"Carta y categorías","Productos por categoría y área de preparación."],
@@ -136,6 +137,17 @@ function button(label,fn,kind="secondary"){return `<button type="button" class="
 function table(headers,rows,empty="No hay registros para mostrar."){return `<div class="table-wrap"><table><thead><tr>${headers.map(x=>`<th>${h(x)}</th>`).join("")}</tr></thead><tbody>${rows.length?rows.map(row=>`<tr>${row.map(x=>`<td>${x??""}</td>`).join("")}</tr>`).join(""):`<tr><td class="empty-cell" colspan="${headers.length}">${h(empty)}</td></tr>`}</tbody></table></div>`}
 function panel(title,content,actions=""){return `<section class="panel"><header class="panel-head"><h2>${h(title)}</h2><div class="actions">${actions}</div></header><div class="panel-body">${content}</div></section>`}
 function input(name,label,type="text",value="",attrs=""){return `<label class="field"><span>${h(label)}</span><input name="${h(name)}" type="${h(type)}" value="${h(value)}" ${attrs}></label>`}
+function authPassword(name,label,attrs){
+ const toggle=bind(e=>{
+   const button=e.target.closest("[data-act]");
+   const field=button.previousElementSibling;
+   const visible=field.type==="password";
+   field.type=visible?"text":"password";
+   button.textContent=visible?"Ocultar":"Mostrar";
+   button.setAttribute("aria-pressed",String(visible));
+ });
+ return `<div class="field"><label for="auth-${name}">${h(label)}</label><div class="auth-password"><input id="auth-${name}" name="${name}" type="password" ${attrs}><button type="button" class="btn secondary" aria-label="Mostrar u ocultar ${h(label.toLowerCase())}" aria-controls="auth-${name}" aria-pressed="false" ${toggle}>Mostrar</button></div></div>`;
+}
 function select(name,label,options,value=""){return `<label class="field"><span>${h(label)}</span><select name="${h(name)}">${options.map(([k,v])=>`<option value="${h(k)}" ${String(k)===String(value)?"selected":""}>${h(v)}</option>`).join("")}</select></label>`}
 let toastTimeout;
 function toast(message,error=false){const el=document.querySelector("#toast");el.textContent=message;el.className=error?"show bad":"show";clearTimeout(toastTimeout);toastTimeout=setTimeout(()=>el.className="",error?7500:4000)}
@@ -244,24 +256,28 @@ function renderAuth(){
  const title=setup?"Abrir el local":register?"Activar mi cuenta":recovery?"Recuperar contraseña":"Iniciar sesión";
  const intro=requestCode?"Configura Gmail para verificar el correo de administración.":creating?"Introduce el código de 6 dígitos que recibiste por correo.":reset?"Si el correo tiene una cuenta activa, recibirás un código de 6 dígitos válido durante 15 minutos.":recovery?"Escribe el correo de tu cuenta para solicitar un código.":"Ingresa con tu correo electrónico y contraseña.";
  const codeField=()=>input("code","Código de verificación","text","","required inputmode=numeric pattern=[0-9]{6} minlength=6 maxlength=6 autocomplete=one-time-code placeholder=000000");
+ const newPasswordAttrs="required minlength=10 maxlength=128 autocomplete=new-password";
+ const newPassword=label=>authPassword("password",label,newPasswordAttrs+' aria-describedby="password-rules"')
+   +'<p id="password-rules" class="muted">Usa de 10 a 128 caracteres, con al menos un número y un símbolo como !, @ o #.</p>'
+   +authPassword("password_confirmation","Confirmar contraseña",newPasswordAttrs);
  let fields="";
  if(requestCode){
    fields=input("email","Correo electrónico del administrador","email",setupEmail,"required maxlength=254 autocomplete=email")
      +input("smtp_email","Remitente Gmail (si es distinto)","email","","maxlength=254")
-     +input("smtp_password","Contraseña de aplicación de Google","password","","required maxlength=32 autocomplete=off")
+     +authPassword("smtp_password","Contraseña de aplicación de Google","required maxlength=32 autocomplete=off")
      +'<p class="muted">Activa la verificación en dos pasos y <a href="https://myaccount.google.com/apppasswords" target="_blank" rel="noopener noreferrer">genera una contraseña de aplicación</a> para el Gmail remitente.</p>';
  }else if(creating){
    fields=input("email","Correo electrónico","email",setup?setupEmail:"","required maxlength=254 autocomplete=email")
      +codeField()
      +input("name","Nombre y apellido","text","","required maxlength=100 autocomplete=name")
-     +input("password","Contraseña de Juniors","password","","required minlength=10 maxlength=128 autocomplete=new-password")
+     +newPassword("Contraseña de Juniors")
      +(setup?'<label class="check"><input type="checkbox" name="demo" checked>Incluir carta e inventario de ejemplo</label>':"");
  }else if(recovery){
    fields=input("email","Correo electrónico","email",setupEmail,"required maxlength=254 autocomplete=email");
-   if(reset)fields+=codeField()+input("password","Nueva contraseña","password","","required minlength=10 maxlength=128 autocomplete=new-password");
+   if(reset)fields+=codeField()+newPassword("Nueva contraseña");
  }else{
    fields=input("email","Correo electrónico","email",setupEmail,"required maxlength=254 autocomplete=username")
-     +input("password","Contraseña","password","","required maxlength=128 autocomplete=current-password");
+     +authPassword("password","Contraseña","required maxlength=128 autocomplete=current-password");
  }
  const label=requestCode||authTab==="recover"?"Enviar código":setup?"Crear administrador":register?"Activar cuenta":reset?"Guardar contraseña":"Ingresar";
  const switchTab=setup?(requestCode?"Ya recibí el código":"Solicitar otro código"):(register||recovery?"Volver a iniciar sesión":"Recuperar contraseña");
@@ -276,9 +292,18 @@ function renderAuth(){
  document.querySelector("#app").innerHTML=`<main class="auth-layout"><section class="auth-photo">${brand()}<div class="auth-sign"><span>COMAS · LIMA</span><b>Pollos y<br>parrillas<span>.</span></b></div></section><section class="auth-main"><div class="auth-box"><div class="eyebrow"><i></i> ${setup?"PRIMER INICIO":"ACCESO DEL PERSONAL"}</div><h1>${title}</h1><p>${intro}</p><form id="auth-form" class="stack">${fields}<p class="err" hidden role="alert"></p><button class="btn primary big">${label} <span>→</span></button></form><div class="auth-alt">${alternate}</div></div></section></main>`;
  document.querySelector("#auth-form").onsubmit=async e=>{
    e.preventDefault();
-   const f=e.currentTarget,p=Object.fromEntries(new FormData(f)),err=f.querySelector(".err"),btn=f.querySelector("button");
+   const f=e.currentTarget,p=Object.fromEntries(new FormData(f)),err=f.querySelector(".err"),btn=f.querySelector(".big");
    btn.disabled=true;err.hidden=true;
    try{
+     if((creating||reset)&&(!/[0-9]/.test(p.password)||!/[\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e]/.test(p.password))){
+       f.elements.password.focus();
+       throw new Error("La contraseña debe incluir al menos un número y un carácter especial, como !, @ o #.");
+     }
+     if((creating||reset)&&p.password!==p.password_confirmation){
+       f.elements.password_confirmation.focus();
+       throw new Error("Las contraseñas deben coincidir.");
+     }
+     delete p.password_confirmation;
      if(requestCode){
        await api("bootstrap_code",p);setupEmail=p.email;authTab="verify";renderAuth();return;
      }

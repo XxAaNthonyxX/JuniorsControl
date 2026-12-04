@@ -159,6 +159,38 @@ def _aplicar_v25(db):
     register_existing_waste_costs(db)
 
 
+def _aplicar_v29(db):
+    from inventario import default_direct_delivery
+
+    db.execute((ROOT/"sql/entrega_directa_v29.sql").read_text(encoding="utf8"))
+    for product_id, name, area in db.execute("SELECT id,name,prep_area FROM inv_products WHERE prep_area=N'Barra'"):
+        if default_direct_delivery(name, area):
+            db.execute("UPDATE inv_products SET direct_delivery=1 WHERE id=?", (product_id,))
+
+
+def _aplicar_v30(db):
+    import porciones
+
+    db.execute((ROOT/"sql/cortes_pollo_v30.sql").read_text(encoding="utf8"))
+    for product_id, in db.execute("SELECT id FROM inv_products"):
+        porciones.sync_cuts(db, product_id)
+
+
+def _aplicar_v31(db):
+    for batch in (ROOT/"sql/catalogo_proveedores_v31.sql").read_text(encoding="utf8").split("\nGO\n"):
+        db.execute(batch)
+
+
+def _aplicar_v34(db):
+    for batch in (ROOT/"sql/peso_preferido_insumo_v34.sql").read_text(encoding="utf8").split("\nGO\n"):
+        db.execute(batch)
+
+
+def _aplicar_v35(db):
+    for batch in (ROOT/"sql/envio_faltantes_v35.sql").read_text(encoding="utf8").split("\nGO\n"):
+        db.execute(batch)
+
+
 def preparar(db):
     if db.execute("SELECT DB_ID()").fetchone()[0] <= 4:
         raise ValueError("Elige una base exclusiva de JuniorsControl.")
@@ -241,6 +273,42 @@ def preparar(db):
             db.execute((ROOT/"sql/perdidas_recepcion_v26.sql").read_text(encoding="utf8"))
             version = 26
         if version == 26:
+            db.execute((ROOT/"sql/areas_proveedores_v27.sql").read_text(encoding="utf8"))
+            version = 27
+        if version == 27:
+            db.execute((ROOT/"sql/reposiciones_proveedores_v28.sql").read_text(encoding="utf8"))
+            version = 28
+        if version == 28:
+            _aplicar_v29(db)
+            version = 29
+        if version == 29:
+            _aplicar_v30(db)
+            version = 30
+        if version == 30:
+            _aplicar_v31(db)
+            version = 31
+        if version == 31:
+            db.execute((ROOT/"sql/mermas_proveedor_v32.sql").read_text(encoding="utf8"))
+            version = 32
+        if version == 32:
+            db.execute((ROOT/"sql/pesos_filetes_v33.sql").read_text(encoding="utf8"))
+            version = 33
+        if version == 33:
+            _aplicar_v34(db)
+            version = 34
+        if version == 34:
+            _aplicar_v35(db)
+            version = 35
+        if version == 35:
+            db.execute((ROOT/"sql/registro_catalogo_proveedor_v36.sql").read_text(encoding="utf8"))
+            version = 36
+        if version == 36:
+            db.execute((ROOT/"sql/delivery_cortes_carta_v37.sql").read_text(encoding="utf8"))
+            version = 37
+        if version == 37:
+            db.execute((ROOT/"sql/tragos_stock_manual_v38.sql").read_text(encoding="utf8"))
+            version = 38
+        if version == 38:
             return
         if version != 2:
             raise ValueError("Versión de esquema incompatible.")
@@ -275,3 +343,15 @@ def preparar(db):
     aplicar_areas_operativas(db)
     _aplicar_v25(db)
     db.execute((ROOT/"sql/perdidas_recepcion_v26.sql").read_text(encoding="utf8"))
+    db.execute((ROOT/"sql/areas_proveedores_v27.sql").read_text(encoding="utf8"))
+    db.execute((ROOT/"sql/reposiciones_proveedores_v28.sql").read_text(encoding="utf8"))
+    _aplicar_v29(db)
+    _aplicar_v30(db)
+    _aplicar_v31(db)
+    db.execute((ROOT/"sql/mermas_proveedor_v32.sql").read_text(encoding="utf8"))
+    db.execute((ROOT/"sql/pesos_filetes_v33.sql").read_text(encoding="utf8"))
+    _aplicar_v34(db)
+    _aplicar_v35(db)
+    db.execute((ROOT/"sql/registro_catalogo_proveedor_v36.sql").read_text(encoding="utf8"))
+    db.execute((ROOT/"sql/delivery_cortes_carta_v37.sql").read_text(encoding="utf8"))
+    db.execute((ROOT/"sql/tragos_stock_manual_v38.sql").read_text(encoding="utf8"))

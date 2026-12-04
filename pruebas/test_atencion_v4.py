@@ -45,11 +45,12 @@ class Stub:
         if 'from inv_cancel_requests where order_id' in s:return Cursor({'id':7} if self.cancellation_pending else None)
         if s.startswith("select 1 from inv_details where order_id=? and status='entregado'"):
             return Cursor((1,) if self.delivered or any(d["status"]=="Entregado" for d in self.details) else None)
-        if 'from inv_details where order_id' in s and 'and detail_no' in s:return Cursor(self.task)
+        if 'from inv_details d join inv_products' in s and 'and d.detail_no' in s:return Cursor(self.task)
         if s.startswith('select * from inv_details where order_id'):return Cursor(rows=self.details)
         if s.startswith('select number,day from inv_orders'):return Cursor({'number':1,'day':inv.today()})
         if 'select count(*),count(case' in s:return Cursor((1,self.delivered))
-        if 'select d.*,p.prep_area' in s:return Cursor(rows=self.lines)
+        if 'select d.*,p.prep_area' in s:
+            return Cursor(rows=[dict({"direct_delivery":False,"sent_at":None},**line) for line in self.lines])
         if 'select * from inv_lines where order_id' in s:return Cursor(rows=self.lines)
         if 'insert into inv_cancel_requests' in s:return Cursor(lastrowid=7)
         return Cursor()
@@ -60,6 +61,20 @@ COOK={'id':3,'name':'Cocinero','role':'area','area':'Orientales'}
 BAR={'id':4,'name':'Barra','role':'area','area':'Barra'}
 
 class TestAtencionV4(unittest.TestCase):
+    def test_clasificar_pollo_recibido_crea_sublotes_del_mismo_insumo(self):
+        db=Stub()
+        lot=dict(id=14,item_id=2,chicken_cut=None,expiry=None,physical=4000,reserved=0)
+        with (patch.object(db,"execute",return_value=Cursor(row=lot)),
+              patch.object(inv,"_item",return_value={"id":2,"area":"Brasas"}),
+              patch.object(inv,"_move") as move,patch.object(inv,"receive",side_effect=[15,16]) as receive):
+            receiver=dict(id=10,role="recepcion",name="Recepción")
+            self.assertEqual(inv._classify_chicken_cuts(db,receiver,14,{"pecho":2,"pierna":2}),{"lots":[15,16]})
+            self.assertEqual(move.call_args.args[2:4],(14,-4000))
+            self.assertEqual([(c.args[2],c.args[3],c.kwargs["cut"],c.kwargs["source_lot_id"]) for c in receive.call_args_list],
+                             [(2,2000,"pecho",14),(2,2000,"pierna",14)])
+            with self.assertRaisesRegex(ValueError,"supera los cuartos"):
+                inv._classify_chicken_cuts(db,receiver,14,{"pecho":3,"pierna":2})
+
     def test_20_tables_and_floors(self):
         for n in range(1,21): self.assertEqual(inv._table_number(str(n)),n)
         for invalid in [0,21,'-1','2A','Mesa 2',True,None]:
@@ -114,6 +129,51 @@ class TestAtencionV4(unittest.TestCase):
         self.assertEqual(out['enviados'],1)
         ins=[args for q,args in db.statements if 'update inv_details set sent_product' in q.lower()]
         self.assertEqual(ins[0][0],'Barra')
+
+    def test_mixed_order_sends_only_prepared_products_and_waiter_delivers_drink(self):
+        drink=dict(product_id=6,qty=2,detail_no=1,sent_product=None,sent_qty=None,
+                   prep_area="Barra",direct_delivery=True,remove_pending=False,status=None)
+        meal=dict(drink,product_id=4,detail_no=2,prep_area="Orientales",direct_delivery=False)
+        db=Stub(lines=[drink,meal])
+        with patch.object(inv,"_reserve_lines"):
+            result=inv._send_to_areas(db,WAITER,dict(id=1,version=1))
+        self.assertEqual(result["enviados"],1)
+        dispatches=[args for sql,args in db.statements if "status='En cola'" in sql]
+        self.assertEqual([(args[0],args[-1]) for args in dispatches],[("Orientales",2)])
+        payload=dict(id=1,version=1,detail_no=1)
+        with self.assertRaises(PermissionError):
+            inv._deliver_direct(db,BAR,payload)
+        self.assertEqual(inv._deliver_direct(db,WAITER,payload)["estado"],"Entregado")
+        self.assertTrue(any("status='Entregado',sent_product=product_id,sent_qty=qty" in sql
+                            for sql,_ in db.statements))
+
+    def test_bar_drink_defaults(self):
+        for name in ("Gaseosa personal", "Coca-Cola (600 ml)", "Fanta", "Cervezas", "Agua mineral"):
+            self.assertTrue(inv.default_direct_delivery(name,"Barra"))
+        self.assertFalse(inv.default_direct_delivery("Jarra de chicha morada","Barra"))
+
+    def test_chicken_cut_reservation_and_returns_keep_the_parts_separate(self):
+        db=Stub()
+        with patch.object(db,"execute",return_value=Cursor(row=("mixto",))),patch.object(inv,"_plan") as plan:
+            plan.side_effect=[[(15,2000,None)],[(16,2000,None)]]
+            self.assertEqual(inv._order_cut_plan(db,20,2,4000,2000),[(15,2000,None),(16,2000,None)])
+            self.assertEqual([(call.args[2],call.kwargs["cut"]) for call in plan.call_args_list],
+                             [(2000,"pecho"),(2000,"pierna")])
+        lots=[dict(portion_cut="mixto",chicken_cut=cut,lot_id=lot) for lot,cut in
+              [(15,"pecho"),(16,"pierna"),(17,"pecho")]]
+        self.assertEqual([[lot["lot_id"] for lot in group] for group in inv._return_lot_groups(lots)],[[15,17],[16]])
+        potatoes=[dict(portion_cut="mixto",chicken_cut=None,lot_id=20)]
+        self.assertEqual(inv._return_lot_groups(potatoes),[potatoes])
+
+    def test_waiter_confirms_preparation_replacement_before_delivering(self):
+        detail=dict(product_id=6,qty=1,detail_no=1,sent_product=4,sent_qty=1,sent_at="2026-11-27",
+                    prep_area="Barra",direct_delivery=True,remove_pending=False,status="En cola")
+        db=Stub(lines=[detail])
+        with self.assertRaisesRegex(ValueError,"Confirma los cambios"):
+            inv._deliver_direct(db,WAITER,dict(id=1,version=1,detail_no=1))
+        with patch.object(inv,"_reserve_lines"):
+            self.assertEqual(inv._send_to_areas(db,WAITER,dict(id=1,version=1))["enviados"],0)
+        self.assertTrue(any("SET sent_product=NULL,sent_qty=NULL" in sql for sql,_ in db.statements))
     def test_saving_removed_details_keeps_the_sent_reservation_until_confirmation(self):
         details=[
             dict(detail_no=1,product_id=6,qty=1,sent_at="2026-11-27",sent_product=6,sent_qty=1,status="Preparando",remove_pending=False),
@@ -211,7 +271,7 @@ class TestAtencionV4(unittest.TestCase):
         class CancelDB(Stub):
             def execute(self,sql,args=()):
                 if sql.startswith("SELECT item_id,amount"):
-                    return Cursor(rows=[(5,500)])
+                    return Cursor(rows=[(5,500,None)])
                 return super().execute(sql,args)
 
             def executemany(self,sql,args):

@@ -29,7 +29,7 @@ class TestPermisosRecepcion(TestCase):
         db = Mock()
         receipt = {"id": 1, "qty_m": 1000, "approved_m": None, "received_m": None,
                    "unit_cents": 400, "area": "Brasas", "purchase_id": 12}
-        db.execute.side_effect = [Cursor(rows=[receipt]), Cursor(), Cursor()]
+        db.execute.side_effect = [Cursor(rows=[receipt]), Cursor(), Cursor(), Cursor()]
 
         state = gestion.state(db, RECEPCION)
 
@@ -38,7 +38,7 @@ class TestPermisosRecepcion(TestCase):
         self.assertEqual(state["receipts"][0]["status"], "Pendiente")
         self.assertEqual(state["receipts"][0]["area"], "Brasas")
         self.assertNotIn("unit_cents", state["receipts"][0])
-        self.assertEqual(db.execute.call_count, 3)
+        self.assertEqual(db.execute.call_count, 4)
 
     def test_rechazar_recepcion_registra_solicitud_sin_sumar_stock(self):
         db = Mock()

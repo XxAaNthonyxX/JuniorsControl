@@ -8,6 +8,8 @@ from datetime import date, datetime, timedelta, timezone
 from collections import defaultdict
 from fractions import Fraction
 from math import lcm
+import hashlib
+import json
 import re
 
 import inventario as inv
@@ -77,7 +79,7 @@ def _cap_line(qty_m, unit_cents):
 
 
 def _price(db, item_id):
-    row = db.execute("""SELECT TOP (1) unit_cents FROM g_receipts WHERE item_id=? AND approved_m>0
+    row = db.execute("""SELECT TOP (1) unit_cents FROM g_receipts WHERE item_id=? AND approved_m>0 AND replacement_for IS NULL AND replacement_waste_id IS NULL
                         ORDER BY reviewed_at DESC,id DESC""", (item_id,)).fetchone()
     return row[0] if row else 0
 
@@ -94,13 +96,17 @@ def budget(db):
     opening = _one(db, "SELECT opening_cents FROM g_settings WHERE id=1")[0]
     sales = inv.net_sales(db)
     spent = committed = issued = 0
-    for r in db.execute("""SELECT r.qty_m,r.approved_m,r.unit_cents,r.line_id,l.physical,
+    for r in db.execute("""SELECT r.qty_m,r.approved_m,r.received_m,r.unit_cents,r.line_id,
+                           l.physical+COALESCE((SELECT SUM(part.physical) FROM inv_lots part WHERE part.source_lot_id=l.id),0) AS physical,
+                           i.supplier_outcome,i.refund_cents,
                            CASE WHEN i.id IS NOT NULL AND i.closed IS NULL THEN 1 ELSE 0 END AS pending_issue
                            FROM g_receipts r LEFT JOIN inv_lots l ON r.lot_id=l.id
                            LEFT JOIN g_incidents i ON i.receipt_id=r.id"""):
         accepted,pending=_receipt_cost(r)
         spent+=accepted
         committed+=pending
+        if dict(r).get("supplier_outcome"):
+            spent+=_amount(_rejected_qty(r),r["unit_cents"])-(r["refund_cents"] or 0)
         if r["approved_m"] is not None and r["physical"] is not None:
             issued+=_amount(r["approved_m"]-r["physical"],r["unit_cents"])
     other=_one(db,"SELECT COALESCE(SUM(cents),0) FROM cash_expenses WHERE purchase_id IS NULL AND void_at IS NULL")[0]
@@ -123,12 +129,16 @@ def _receipt(db, user, p):
 
 def _receive(db, user, p):
     _require(user, "admin", "recepcion")
-    r = _one(db, "SELECT * FROM g_receipts WHERE id=?", _int(p.get("id"), "recepción", 1))
+    r = dict(_one(db, """SELECT r.*,l.chicken_breast,l.chicken_leg FROM g_receipts r
+                          LEFT JOIN g_lines l ON l.id=r.line_id WHERE r.id=?""", _int(p.get("id"), "recepción", 1)))
     if r["approved_m"] is not None:
         raise ValueError("Esta recepción ya fue revisada.")
     if "version" in p and _int(p["version"],"versión",1)!=r["version"]:
         raise ValueError("La hoja de compra cambió. Actualiza la recepción antes de revisarla.")
     item = _item(db,r["item_id"])
+    piece=r.get("piece_milli")
+    if piece:
+        item=dict(item,display_unit=item["display_unit"] or "piezas",display_unit_milli=piece)
     approved = inv.item_quantity(item["name"],p.get("approved"),"Cantidad aprobada",unit=item["unit"],item=item,
                                  minimum=0,previous=r["qty_m"])
     # En la interfaz anterior se conocía el total de la diferencia, sin su desglose.
@@ -141,13 +151,34 @@ def _receive(db, user, p):
     partial = approved < r["qty_m"] or (received is not None and received != approved)
     reason = _text(p.get("reason", ""), "motivo de inconformidad", 500, optional=not partial)
     lot_id = None
+    cuts=p.get("chicken_cuts")
+    if cuts is not None and (not isinstance(cuts,dict) or not approved or piece):
+        raise ValueError("Indica los cortes solo para una cantidad de pollo aprobada.")
+    if approved and r.get("chicken_breast") is not None:
+        if cuts is None and approved==r["qty_m"]:
+            cuts={"pecho":r["chicken_breast"],"pierna":r["chicken_leg"]}
+        cuts=cuts or {}
+        breast=inv._scaled(cuts.get("pecho",0),1,"Cuartos de pecho",low=0,high=r["chicken_breast"])
+        leg=inv._scaled(cuts.get("pierna",0),1,"Cuartos de pierna",low=0,high=r["chicken_leg"])
+        if (breast+leg)*1000!=approved:
+            raise ValueError("Los cuartos de pecho y pierna deben sumar la cantidad aprobada.")
+        cuts={"pecho":breast,"pierna":leg}
     if approved:
         lot_id = inv.receive(db,user,r["item_id"],approved,p.get("expiry") or None,
-                             "Recepción aprobada", f"RC{r['id']:04d}")
+                             "Recepción aprobada", f"RC{r['id']:04d}",**({"piece_milli":piece} if piece else {}))
+        if cuts is not None:
+            inv._classify_chicken_cuts(db,user,lot_id,cuts)
     at = stamp()
     db.execute("""UPDATE g_receipts SET approved_m=?,received_m=?,reason=?,lot_id=?,reviewed_at=?,reviewer=?,
                   version=version+1 WHERE id=?""",
                (approved, received, reason, lot_id, at, user["name"], r["id"]))
+    if p.get("supplier_lot"):
+        supplier_lot = _text(p["supplier_lot"], "lote del proveedor", 100)
+        db.execute("UPDATE g_receipts SET supplier_lot=? WHERE id=?", (supplier_lot,r["id"]))
+    if r.get("replacement_for") or r.get("replacement_waste_id"):
+        db.execute("UPDATE g_receipts SET replacement_day=? WHERE id=?", (inv.business_day(db),r["id"]))
+        _sync_purchase_receipt_state(db,r["replacement_purchase_id"])
+        return r["id"]
     if partial:
         db.execute("INSERT INTO g_incidents(receipt_id,created,loss_day) VALUES(?,?,?)",
                    (r["id"], at, inv.business_day(db)))
@@ -162,6 +193,8 @@ def _sync_purchase_receipt_state(db,purchase_id):
     db.execute("""UPDATE g_purchases SET version=version+1,status=CASE WHEN EXISTS (
                     SELECT 1 FROM g_receipts r JOIN g_lines l ON r.line_id=l.id
                     WHERE l.purchase_id=g_purchases.id AND r.approved_m IS NULL
+                  ) OR EXISTS (
+                    SELECT 1 FROM g_receipts WHERE replacement_purchase_id=g_purchases.id AND approved_m IS NULL
                   ) THEN 'Enviada' ELSE 'Recibida' END WHERE id=?""",(purchase_id,))
 
 
@@ -177,9 +210,15 @@ def _resolve(db, user, p):
     if not admit:
         remaining=receipt["qty_m"]-receipt["approved_m"]
         if remaining:
-            db.execute("""INSERT INTO g_receipts(item_id,line_id,supplier,qty_m,unit_cents,created,actor)
-                          VALUES(?,?,?,?,?,?,?)""",(receipt["item_id"],receipt["line_id"],receipt["supplier"],
-                          remaining,receipt["unit_cents"],at,user["name"]))
+            piece=dict(receipt).get("piece_milli")
+            if piece:
+                db.execute("""INSERT INTO g_receipts(item_id,line_id,supplier,qty_m,unit_cents,created,actor,piece_milli)
+                              VALUES(?,?,?,?,?,?,?,?)""",(receipt["item_id"],receipt["line_id"],receipt["supplier"],
+                              remaining,receipt["unit_cents"],at,user["name"],piece))
+            else:
+                db.execute("""INSERT INTO g_receipts(item_id,line_id,supplier,qty_m,unit_cents,created,actor)
+                              VALUES(?,?,?,?,?,?,?)""",(receipt["item_id"],receipt["line_id"],receipt["supplier"],
+                              remaining,receipt["unit_cents"],at,user["name"]))
     db.execute("UPDATE g_incidents SET decision=?,resolution=?,closed=?,closer=?,reversal_day=? WHERE id=?",
                (admit,resolution,at,user["name"],None if admit else inv.business_day(db),issue["id"]))
     if receipt["line_id"]:
@@ -189,19 +228,197 @@ def _resolve(db, user, p):
     return issue["id"]
 
 
-def _save_supplier_whatsapp(db, user, p):
-    _require(user, "admin", "recepcion")
-    incident_id = _int(p.get("id"), "solicitud", 1)
-    phone = re.sub(r"[\s().-]", "", _text(p.get("whatsapp"), "WhatsApp", 40))
+def _rejected_qty(receipt):
+    expected, received, approved = receipt["qty_m"], receipt["received_m"], receipt["approved_m"]
+    if received is None:
+        received = expected if approved == 0 else approved
+    return max(0,min(expected,received)-approved)
+
+
+def _supplier_resolution(db, user, p):
+    _require(user,"admin","caja")
+    issue = _one(db,"SELECT * FROM g_incidents WHERE id=?",_int(p.get("id"),"solicitud",1))
+    action = p.get("outcome")
+    if issue["decision"] == 0 or issue["refund_cents"] is not None:
+        raise ValueError("La solicitud ya fue cerrada.")
+    receipt = _one(db,"SELECT * FROM g_receipts WHERE id=?",issue["receipt_id"])
+    if action == "refund_received":
+        if issue["supplier_outcome"] != "refund":
+            raise ValueError("Primero registra que el proveedor ofreció el reembolso.")
+        limit = _amount(_rejected_qty(receipt),receipt["unit_cents"])
+        amount = _int(p.get("cents"),"importe recibido",1,limit)
+        reference = _text(p.get("reference",""),"referencia del reembolso",120,optional=True)
+        db.execute("""UPDATE g_incidents SET refund_cents=?,refund_day=?,refund_actor=?,refund_reference=?
+                      WHERE id=?""",(amount,inv.business_day(db),user["name"],reference,issue["id"]))
+        return issue["id"]
+    if issue["supplier_outcome"] or action not in ("replacement","refund","declined"):
+        raise ValueError("Esta solicitud ya tiene una respuesta del proveedor o la opción es inválida.")
+    if action != "declined" and not _rejected_qty(receipt):
+        raise ValueError("Esta solicitud no contiene unidades rechazadas dentro de la cantidad pedida.")
+    note = _text(p.get("resolution"),"respuesta del proveedor",500)
+    db.execute("""UPDATE g_incidents SET supplier_outcome=?,decision=1,resolution=?,closed=?,closer=?
+                  WHERE id=?""",(action,note,stamp(),user["name"],issue["id"]))
+    if receipt["line_id"]:
+        purchase_id = _one(db,"SELECT purchase_id FROM g_lines WHERE id=?",receipt["line_id"])[0]
+        _sync_purchase_expense(db,purchase_id,user["name"])
+    return issue["id"]
+
+
+def _pending_replacements(db):
+    result = []
+    for row in db.execute("""SELECT i.id,r.item_id,r.supplier,r.qty_m,r.received_m,r.approved_m,r.piece_milli,
+                    COALESCE(SUM(CASE WHEN x.approved_m IS NULL THEN x.qty_m ELSE x.approved_m END),0) AS assigned
+                FROM g_incidents i JOIN g_receipts r ON r.id=i.receipt_id
+                LEFT JOIN g_receipts x ON x.replacement_for=i.id
+                WHERE i.supplier_outcome='replacement'
+                GROUP BY i.id,r.item_id,r.supplier,r.qty_m,r.received_m,r.approved_m,r.piece_milli ORDER BY i.id"""):
+        qty = _rejected_qty(row)-row["assigned"]
+        if qty>0:
+            result.append(dict(row,remaining_m=qty))
+    for row in db.execute("""SELECT w.id AS waste_id,w.item_id,w.supplier_name AS supplier,l.piece_milli,
+                    w.qty_m-COALESCE(SUM(COALESCE(r.approved_m,r.qty_m)),0) AS remaining_m
+                FROM g_wastes w LEFT JOIN g_receipts r ON r.replacement_waste_id=w.id LEFT JOIN inv_lots l ON l.id=w.lot_id
+                WHERE w.status=N'Aprobada' AND w.supplier_recognized=1 AND w.supplier_name IS NOT NULL
+                GROUP BY w.id,w.item_id,w.supplier_name,w.qty_m,l.piece_milli ORDER BY w.id"""):
+        if row["remaining_m"]>0:
+            result.append(dict(row))
+    return result
+
+
+def _supplier_phone(value):
+    phone = re.sub(r"[\s().-]", "", _text(value, "WhatsApp", 40))
     if re.fullmatch(r"9[0-9]{8}", phone):
         phone = "51" + phone
     phone = phone.removeprefix("+").removeprefix("00")
     if not re.fullmatch(r"[1-9][0-9]{7,14}", phone):
         raise ValueError("Escribe el número de WhatsApp con su código de país.")
-    supplier = _one(db, """SELECT LOWER(LTRIM(RTRIM(r.supplier))) FROM g_incidents i
-                           JOIN g_receipts r ON r.id=i.receipt_id WHERE i.id=?""", incident_id)[0]
-    if not db.execute("UPDATE g_supplier_contacts SET whatsapp=? WHERE supplier=?", (phone, supplier)).rowcount:
+    return phone
+
+
+def _upsert_supplier_contact(db, supplier, phone):
+    if not db.execute("UPDATE g_supplier_contacts SET whatsapp=? WHERE LOWER(supplier)=LOWER(?)",
+                      (phone, supplier)).rowcount:
         db.execute("INSERT INTO g_supplier_contacts(supplier,whatsapp) VALUES(?,?)", (supplier, phone))
+
+
+def _save_supplier(db, user, p):
+    _require(user, "admin")
+    supplier = _text(p.get("supplier"), "proveedor", 100)
+    phone = _supplier_phone(p.get("whatsapp"))
+    from acceso import _email
+    email = _email({"email":p["account_email"]}) if p.get("account_email") else None
+    areas = p.get("areas", [])
+    if not isinstance(areas,list) or any(area not in inv.INVENTORY_AREAS for area in areas):
+        raise ValueError("Selecciona áreas válidas para el proveedor.")
+    encoded = json.dumps([area for area in inv.INVENTORY_AREAS if area in areas],ensure_ascii=False)
+    original = p.get("original")
+    previous = _text(original,"proveedor original",100) if original is not None else ""
+    duplicate = db.execute("SELECT supplier FROM g_supplier_contacts WHERE LOWER(supplier)=LOWER(?)",(supplier,)).fetchone()
+    if duplicate and duplicate[0].lower()!=previous.lower():
+        raise ValueError("Ya existe un proveedor con ese nombre. Puedes editarlo en el catálogo.")
+    if not previous:
+        db.execute("INSERT INTO g_supplier_contacts(supplier,whatsapp,areas,account_email) VALUES(?,?,?,?)",(supplier,phone,encoded,email))
+        return
+    if not db.execute("UPDATE g_supplier_contacts SET supplier=?,whatsapp=?,areas=?,account_email=? WHERE supplier=?",
+                      (supplier,phone,encoded,email,previous)).rowcount:
+        raise ValueError("El proveedor cambió. Actualiza el catálogo y vuelve a intentarlo.")
+    if supplier != previous:
+        db.execute("UPDATE g_purchases SET supplier=? WHERE LOWER(supplier)=LOWER(?)",(supplier,previous))
+        db.execute("UPDATE g_receipts SET supplier=? WHERE LOWER(supplier)=LOWER(?)",(supplier,previous))
+        db.execute("UPDATE g_wastes SET supplier_name=? WHERE LOWER(supplier_name)=LOWER(?)",(supplier,previous))
+
+
+def supplier_portal(db,user):
+    _require(user,"proveedor")
+    profile=db.execute("SELECT catalog_id,supplier,areas FROM g_supplier_contacts WHERE account_email=?",(user["email"],)).fetchone()
+    if not profile:
+        return {"supplier_profile":None,"supplier_items":[]}
+    areas=json.loads(profile["areas"])
+    items=[dict(row) for row in db.execute("""SELECT i.id,i.name,i.unit,i.area,p.unit_cents,p.item_id AS catalog_item_id
+        FROM inv_items i LEFT JOIN g_supplier_prices p ON p.item_id=i.id AND p.catalog_id=?
+        ORDER BY i.name""",(profile["catalog_id"],)) if row["area"] in areas]
+    return {"supplier_profile":dict(profile),"supplier_items":items}
+
+
+def _supplier_price(db,user,p):
+    portal=supplier_portal(db,user)
+    item_id=_int(p.get("item_id"),"insumo",1)
+    if not any(i["id"]==item_id for i in portal["supplier_items"]):
+        raise PermissionError("Este insumo no pertenece al catálogo autorizado para tu cuenta.")
+    catalog_id=portal["supplier_profile"]["catalog_id"]
+    if p.get("remove") is True:
+        db.execute("DELETE FROM g_supplier_prices WHERE catalog_id=? AND item_id=?",(catalog_id,item_id))
+        return item_id
+    cost=_int(p.get("unit_cents"),"precio unitario",1)
+    _cap_line(1000,cost)
+    updated=stamp()
+    if not db.execute("UPDATE g_supplier_prices SET unit_cents=?,updated_at=? WHERE catalog_id=? AND item_id=?",
+                      (cost,updated,catalog_id,item_id)).rowcount:
+        db.execute("INSERT INTO g_supplier_prices(catalog_id,item_id,unit_cents,updated_at) VALUES(?,?,?,?)",
+                   (catalog_id,item_id,cost,updated))
+    return item_id
+
+
+def _register_supplier_items(db,user,p):
+    _require(user,"admin")
+    supplier=_text(p.get("supplier"),"proveedor",100)
+    contact=_one(db,"SELECT catalog_id,areas FROM g_supplier_contacts WHERE LOWER(supplier)=LOWER(?)",supplier)
+    catalog_id=contact["catalog_id"]
+    areas=json.loads(contact["areas"])
+    entries=p.get("items")
+    if not isinstance(entries,list) or not 1<=len(entries)<=500:
+        raise ValueError("Selecciona al menos un insumo para registrar.")
+    checked={}
+    initial_areas=set()
+    for entry in entries:
+        if not isinstance(entry,dict):
+            raise ValueError("Revisa los insumos seleccionados.")
+        item=_item(db,entry.get("item_id"))
+        item_id=item["id"]
+        if areas and item["area"] not in areas:
+            raise ValueError("El insumo pertenece a un área fuera del catálogo de este proveedor.")
+        initial_areas.add(item["area"])
+        if item_id in checked or db.execute("SELECT 1 FROM g_supplier_prices WHERE catalog_id=? AND item_id=?",(catalog_id,item_id)).fetchone():
+            raise ValueError("Un insumo ya figura en el catálogo. Actualiza la lista antes de continuar.")
+        price=entry.get("unit_cents")
+        checked[item_id]=None if price is None else _int(price,"precio inicial",1)
+    at=stamp()
+    db.executemany("INSERT INTO g_supplier_prices(catalog_id,item_id,unit_cents,updated_at) VALUES(?,?,?,?)",
+                   ((catalog_id,item_id,price,at) for item_id,price in checked.items()))
+    if not areas:
+        db.execute("UPDATE g_supplier_contacts SET areas=? WHERE catalog_id=?",
+                   (json.dumps([area for area in inv.INVENTORY_AREAS if area in initial_areas],ensure_ascii=False),catalog_id))
+    return catalog_id
+
+
+def _supplier_quotes(db,supplier):
+    if not supplier:
+        return None
+    contact=db.execute("SELECT catalog_id,areas FROM g_supplier_contacts WHERE LOWER(supplier)=LOWER(?)",(supplier,)).fetchone()
+    if not contact:
+        return None
+    areas=json.loads(contact["areas"])
+    return {row["item_id"]:row["unit_cents"] for row in db.execute("""SELECT p.item_id,p.unit_cents,i.area
+        FROM g_supplier_prices p JOIN inv_items i ON i.id=p.item_id WHERE p.catalog_id=?""",(contact["catalog_id"],)) if row["area"] in areas}
+
+
+def _check_supplier_quotes(db,supplier,lines,locked=None):
+    prices=_supplier_quotes(db,supplier)
+    if prices is None:
+        return
+    locked=locked or {}
+    for item_id,_,cost in lines:
+        if item_id in locked and cost!=locked[item_id] or item_id not in locked and item_id not in prices:
+            raise ValueError("Usa los insumos ofrecidos por el proveedor y conserva los precios de las líneas ya enviadas.")
+
+
+def _save_supplier_whatsapp(db, user, p):
+    _require(user, "admin", "recepcion")
+    incident_id = _int(p.get("id"), "solicitud", 1)
+    phone = _supplier_phone(p.get("whatsapp"))
+    supplier = _one(db, """SELECT LTRIM(RTRIM(r.supplier)) FROM g_incidents i
+                           JOIN g_receipts r ON r.id=i.receipt_id WHERE i.id=?""", incident_id)[0]
+    _upsert_supplier_contact(db, supplier, phone)
     return incident_id
 
 
@@ -226,6 +443,11 @@ def _waste(db, user, p):
     if p.get("lot_id") in (None,""):
         raise ValueError("Selecciona el lote afectado.")
     lot_id = _int(p["lot_id"], "lote", 1)
+    if isinstance(p.get("qty"),dict) and p["qty"].get("piece") is True:
+        lot=_one(db,"SELECT piece_milli FROM inv_lots WHERE id=?",lot_id)
+        if not lot["piece_milli"]:
+            raise ValueError("El lote no tiene un peso por pieza registrado.")
+        item=dict(item,display_unit=item["display_unit"] or "piezas",display_unit_milli=lot["piece_milli"])
     amount=inv.item_quantity(item["name"],p.get("qty"),unit=item["unit"],item=item)
     source_id,quantity=inv.porciones.resolve(db,item["id"],amount)
     reason = _text(p.get("reason"), "motivo de la merma", 500)
@@ -276,14 +498,78 @@ def _review_waste(db, user, p):
     return waste["id"]
 
 
+def _waste_supplier(db,lot_id):
+    row=db.execute("""SELECT TOP (1) r.supplier FROM inv_lots l JOIN g_receipts r
+                      ON r.lot_id=COALESCE(l.source_lot_id,l.id) WHERE l.id=? ORDER BY r.id DESC""",(lot_id,)).fetchone()
+    return row[0] if row else None
+
+
+def _answer_waste_supplier(db,user,p):
+    _require(user,"admin")
+    waste=_one(db,"SELECT * FROM g_wastes WHERE id=?",_int(p.get("id"),"merma",1))
+    if waste["status"]!="Aprobada":
+        raise ValueError("Primero aprueba la merma.")
+    recognized=_flag(p)
+    if waste["supplier_recognized"]!=p.get("previous"):
+        raise ValueError("La respuesta cambió. Actualiza el reporte.")
+    if recognized==waste["supplier_recognized"]:
+        return waste["id"]
+    supplier=_waste_supplier(db,waste["lot_id"])
+    if not recognized and waste["cost_cents"] is None:
+        cost=_int(p.get("cost_cents"),"costo total de la merma")
+    else:
+        cost=waste["cost_cents"]
+    if not recognized and waste["supplier_recognized"]:
+        if db.execute("SELECT 1 FROM g_receipts WHERE replacement_waste_id=? AND approved_m>0",(waste["id"],)).fetchone():
+            raise ValueError("Ya ingresaron unidades de la reposición al inventario.")
+        pending=list(db.execute("""SELECT DISTINCT replacement_purchase_id FROM g_receipts
+            WHERE replacement_waste_id=? AND approved_m IS NULL""",(waste["id"],)))
+        if pending:
+            db.execute("""UPDATE g_receipts SET approved_m=0,received_m=0,reviewed_at=?,reviewer=?,
+                reason=N'Reposición cancelada por cambio de respuesta del proveedor',version=version+1
+                WHERE replacement_waste_id=? AND approved_m IS NULL""",(stamp(),user["name"],waste["id"]))
+            for purchase_id, in pending:
+                _sync_purchase_receipt_state(db,purchase_id)
+    db.execute("""UPDATE g_wastes SET supplier_name=?,supplier_recognized=?,cost_cents=?,expense_day=?,
+                  supplier_answered_at=?,supplier_answered_by=? WHERE id=?""",
+               (supplier,recognized,cost,None if recognized else inv.business_day(db),stamp(),user["name"],waste["id"]))
+    return waste["id"]
+
+
+def _waste_replacement_exists(db,waste_id):
+    return bool(db.execute("SELECT 1 FROM g_receipts WHERE replacement_waste_id=? AND ISNULL(approved_m,-1)<>0",(waste_id,)).fetchone())
+
+
+def _undo_waste(db,user,p):
+    _require(user,"admin")
+    waste=_one(db,"SELECT * FROM g_wastes WHERE id=?",_int(p.get("id"),"merma",1))
+    if waste["status"]!="Aprobada" or _waste_replacement_exists(db,waste["id"]):
+        raise ValueError("Solo se puede deshacer una aprobación sin reposiciones enviadas.")
+    ref=inv.public("ME",waste["id"])
+    plan=db.execute("""SELECT m.lot_id,SUM(-m.delta) AS amount,l.expiry FROM inv_moves m
+                    JOIN inv_lots l ON l.id=m.lot_id WHERE m.ref=?
+                    AND (m.reason LIKE N'Merma: %' OR m.reason=N'Reversión de aprobación de merma')
+                    GROUP BY m.lot_id,l.expiry HAVING SUM(-m.delta)>0""",(ref,)).fetchall()
+    if sum(amount for _,amount,_ in plan)!=waste["qty_m"]:
+        raise ValueError("Faltan movimientos del lote original para revertir la merma.")
+    for lot,amount,_ in plan:
+        inv._move(db,user,lot,amount,"Reversión de aprobación de merma",ref)
+    _reserve_waste(db,waste["id"],plan)
+    db.execute("""UPDATE g_wastes SET status='Pendiente',reviewed_at=NULL,reviewer=NULL,expense_day=NULL,
+                  supplier_recognized=NULL,supplier_name=NULL,supplier_answered_at=NULL,supplier_answered_by=NULL
+                  WHERE id=?""",(waste["id"],))
+    return waste["id"]
+
+
 def _waste_lot_cost(db, losses):
     if not losses:
         return None
     value = Fraction(0)
     for lot_id, amount in losses.items():
         row = db.execute("""SELECT TOP (1) r.approved_m,r.unit_cents,m.delta AS entered_m
-                            FROM g_receipts r JOIN inv_moves m ON m.lot_id=r.lot_id
-                            WHERE r.lot_id=? AND r.approved_m>0 AND r.unit_cents>0 AND m.delta>0
+                            FROM inv_lots l JOIN g_receipts r ON r.lot_id=COALESCE(l.source_lot_id,l.id)
+                            JOIN inv_moves m ON m.lot_id=r.lot_id
+                            WHERE l.id=? AND r.approved_m>0 AND r.unit_cents>0 AND m.delta>0
                               AND m.reason=N'Recepción aprobada' ORDER BY m.id,r.id""", (lot_id,)).fetchone()
         if row is None:
             return None
@@ -312,7 +598,7 @@ def _set_waste_cost(db, user, p):
     return waste_id
 
 
-def _lines(db, rows, previous=None):
+def _lines(db, rows, previous=None, weights=None, cuts=None):
     if not isinstance(rows, list) or not rows:
         raise ValueError("Incluye al menos un insumo en la compra.")
     checked, seen = [], set()
@@ -325,16 +611,38 @@ def _lines(db, rows, previous=None):
         if item_id in seen:
             raise ValueError("Agrupa la cantidad del mismo insumo en una sola línea.")
         seen.add(item_id)
-        quantity = inv.item_quantity(item["name"],r.get("qty"),unit=item["unit"],item=item,previous=previous.get(item_id))
+        if r.get("piece_grams") not in (None,""):
+            piece=inv.recipe_ingredient_quantity(item,{"grams":r["piece_grams"]})
+            quantity=piece*_int(r.get("qty"),"número de piezas",1,1_000_000_000//piece)
+            if weights is not None:
+                weights[item_id]=piece
+        else:
+            quantity = inv.item_quantity(item["name"],r.get("qty"),unit=item["unit"],item=item,previous=previous.get(item_id))
+        if "chicken_cuts" in r:
+            parts=r["chicken_cuts"]
+            if (not isinstance(parts,dict) or r.get("piece_grams") or
+                not db.execute("SELECT 1 FROM inv_portion_groups WHERE base_id=?",(item_id,)).fetchone()):
+                raise ValueError("Indica pecho y pierna en la línea de cuartos de pollo.")
+            breast=inv._scaled(parts.get("pecho",0),1,"Cuartos de pecho",low=0)
+            leg=inv._scaled(parts.get("pierna",0),1,"Cuartos de pierna",low=0)
+            if (breast+leg)*1000!=quantity:
+                raise ValueError("Los cuartos de pecho y pierna deben sumar la cantidad pedida.")
+            if cuts is not None:
+                cuts[item_id]=(breast,leg)
         cost = _int(r.get("unit_cents"), "precio unitario")
         _cap_line(quantity, cost)
         checked.append((item_id, quantity, cost))
     return checked
 
 
-def _put_lines(db, purchase_id, lines):
+def _put_lines(db, purchase_id, lines, weights=None, cuts=None):
     db.executemany("INSERT INTO g_lines(purchase_id,item_id,qty_m,unit_cents) VALUES(?,?,?,?)",
                    ((purchase_id, *line) for line in lines))
+    for item_id,piece in (weights or {}).items():
+        db.execute("UPDATE g_lines SET piece_milli=? WHERE purchase_id=? AND item_id=?",(piece,purchase_id,item_id))
+    for item_id,(breast,leg) in (cuts or {}).items():
+        db.execute("UPDATE g_lines SET chicken_breast=?,chicken_leg=? WHERE purchase_id=? AND item_id=?",
+                   (breast,leg,purchase_id,item_id))
 
 
 def _assignee(db, value):
@@ -357,8 +665,11 @@ def _require_current_lot(day):
 
 def _purchase(db, user, p):
     _require(user, "admin")
-    lines = _lines(db,p.get("lines"))
+    weights={}
+    cuts={}
+    lines = _lines(db,p.get("lines"),weights=weights,cuts=cuts)
     supplier = _text(p.get("supplier",""), "proveedor", 100, optional=True)
+    _check_supplier_quotes(db,supplier,lines)
     delegate = _assignee(db,p.get("assignee_id"))
     created = stamp()
     origin = "Manual"
@@ -374,7 +685,7 @@ def _purchase(db, user, p):
     _require_current_lot(day)
     cur = db.execute("""INSERT INTO g_purchases(origin,created,actor,supplier,assignee_id,status,purchase_day) OUTPUT INSERTED.id
                         VALUES(?,?,?,?,?,'Borrador',?)""",(origin,created,user["name"],supplier,delegate,day))
-    _put_lines(db,cur.lastrowid,lines)
+    _put_lines(db,cur.lastrowid,lines,weights,cuts)
     return cur.lastrowid
 
 
@@ -401,13 +712,18 @@ def _edit_purchase(db, user, p):
         _edit_sent_purchase(db,user,purchase,p,supplier)
     elif "lines" in p:
         previous = dict(db.execute("SELECT item_id,qty_m FROM g_lines WHERE purchase_id=?",(purchase["id"],)))
-        lines = _lines(db,p["lines"],previous)
+        weights={}
+        cuts={}
+        lines = _lines(db,p["lines"],previous,weights,cuts)
+        _check_supplier_quotes(db,supplier,lines)
         if user["role"] != "admin":
             # La delegación permite cotizar la hoja asignada, no consultar otros insumos.
             if any(item_id not in previous for item_id,_,_ in lines):
                 raise PermissionError("La delegación solo permite editar los insumos de la hoja asignada.")
         db.execute("DELETE FROM g_lines WHERE purchase_id=?",(purchase["id"],))
-        _put_lines(db,purchase["id"],lines)
+        _put_lines(db,purchase["id"],lines,weights,cuts)
+    elif supplier!=purchase["supplier"]:
+        raise ValueError("Incluye los insumos y sus precios para cambiar de proveedor.")
     db.execute("UPDATE g_purchases SET supplier=?,assignee_id=?,version=version+1 WHERE id=?",(supplier,delegate,purchase["id"]))
     return purchase["id"]
 
@@ -416,8 +732,15 @@ def _edit_sent_purchase(db,user,purchase,p,supplier):
     pid=purchase["id"]
     existing={r["item_id"]:r for r in db.execute("SELECT * FROM g_lines WHERE purchase_id=?",(pid,))}
     previous={item_id:r["qty_m"] for item_id,r in existing.items()}
-    lines=_lines(db,p["lines"],previous) if "lines" in p else [
+    weights={}
+    existing_cuts={item_id:(dict(r).get("chicken_breast"),dict(r).get("chicken_leg")) for item_id,r in existing.items()}
+    cuts={}
+    lines=_lines(db,p["lines"],previous,weights,cuts) if "lines" in p else [
         (item_id,r["qty_m"],r["unit_cents"]) for item_id,r in existing.items()]
+    if "lines" not in p:
+        cuts=existing_cuts
+    locked={item:r["unit_cents"] for item,r in existing.items()} if supplier==purchase["supplier"] else {}
+    _check_supplier_quotes(db,supplier,lines,locked)
     if not supplier or any(not cost for _,_,cost in lines):
         raise ValueError("Indica el proveedor y cotiza todos los insumos de la lista enviada.")
     if user["role"]!="admin" and any(item_id not in existing for item_id,_,_ in lines):
@@ -427,13 +750,24 @@ def _edit_sent_purchase(db,user,purchase,p,supplier):
           LEFT JOIN g_incidents i ON i.receipt_id=r.id WHERE l.purchase_id=? ORDER BY r.id""",(pid,)):
         receipts[receipt["item_id"]].append(receipt)
     proposed={item_id:(qty,cost) for item_id,qty,cost in lines}
+    replacements = {row[0] for row in db.execute(
+        """SELECT DISTINCT item_id FROM g_receipts WHERE replacement_purchase_id=?
+           AND (replacement_waste_id IS NULL OR ISNULL(approved_m,-1)<>0)""",(pid,))}
+    if replacements and (supplier!=purchase["supplier"] or not replacements.issubset(proposed)):
+        raise ValueError("Conserva el proveedor y los insumos con reposiciones vinculadas a esta compra.")
     pending_lines=[]
     old_cost=new_cost=0
     for item_id in existing.keys()|proposed.keys():
         old=existing.get(item_id)
         qty,cost=proposed.get(item_id,(0,0))
+        if qty and old and "lines" in p and weights.get(item_id)!=dict(old).get("piece_milli"):
+            raise ValueError("Conserva el peso por pieza de la línea ya enviada.")
         reviewed=[r for r in receipts[item_id] if r["approved_m"] is not None]
         pending=[r for r in receipts[item_id] if r["approved_m"] is None]
+        prior_cuts=existing_cuts.get(item_id,(None,None))
+        next_cuts=cuts.get(item_id,(None,None))
+        if reviewed and (prior_cuts!=next_cuts or prior_cuts[0] is not None and qty!=old["qty_m"]):
+            raise ValueError("Los cortes de esta línea ya pasaron por Recepción. Agrega más cuartos en una ampliación del lote.")
         fixed=sum(r["approved_m"] if r["decision"]==0 else r["qty_m"] for r in reviewed)
         if reviewed and (not qty or qty<fixed or cost!=old["unit_cents"] or supplier!=purchase["supplier"]):
             raise ValueError("Conserva los insumos ya revisados, su cantidad tramitada, su costo y su proveedor.")
@@ -446,6 +780,10 @@ def _edit_sent_purchase(db,user,purchase,p,supplier):
         raise ValueError("Saldo insuficiente para aumentar el importe pendiente de recepción.")
     at=stamp()
     for item_id,old,qty,cost,remaining,pending in pending_lines:
+        if old and qty and existing_cuts[item_id]!=cuts.get(item_id,(None,None)):
+            db.execute("UPDATE g_lines SET chicken_breast=?,chicken_leg=? WHERE id=?",
+                       (*cuts.get(item_id,(None,None)),old["id"]))
+            db.execute("UPDATE g_receipts SET version=version+1 WHERE line_id=? AND approved_m IS NULL",(old["id"],))
         if old and (qty,cost)==(old["qty_m"],old["unit_cents"]) and supplier==purchase["supplier"]:
             continue
         for r in pending:
@@ -459,9 +797,16 @@ def _edit_sent_purchase(db,user,purchase,p,supplier):
         else:
             line_id=db.execute("""INSERT INTO g_lines(purchase_id,item_id,qty_m,unit_cents) OUTPUT INSERTED.id
                                   VALUES(?,?,?,?)""",(pid,item_id,qty,cost)).lastrowid
+            if item_id in weights:
+                db.execute("UPDATE g_lines SET piece_milli=? WHERE id=?",(weights[item_id],line_id))
+            if item_id in cuts:
+                db.execute("UPDATE g_lines SET chicken_breast=?,chicken_leg=? WHERE id=?",(*cuts[item_id],line_id))
         if remaining:
             db.execute("""INSERT INTO g_receipts(item_id,line_id,supplier,qty_m,unit_cents,created,actor)
                           VALUES(?,?,?,?,?,?,?)""",(item_id,line_id,supplier,remaining,cost,at,user["name"]))
+            piece=dict(old).get("piece_milli") if old else weights.get(item_id)
+            if piece:
+                db.execute("UPDATE g_receipts SET piece_milli=? WHERE line_id=? AND approved_m IS NULL",(piece,line_id))
     _sync_purchase_receipt_state(db,pid)
     _sync_purchase_expense(db,pid,user["name"])
 
@@ -508,6 +853,7 @@ def _quoted_purchase(db,purchase):
     lines = list(db.execute("SELECT * FROM g_lines WHERE purchase_id=?",(purchase["id"],)))
     if not purchase["supplier"] or not lines or any(not r["unit_cents"] for r in lines):
         raise ValueError(f"Completa el proveedor y la cotización en {inv.public('OC',purchase['id'])}.")
+    _check_supplier_quotes(db,purchase["supplier"],[(r["item_id"],r["qty_m"],r["unit_cents"]) for r in lines])
     return lines
 
 
@@ -517,13 +863,27 @@ def _check_purchase_funds(db,lines):
         raise ValueError("Saldo insuficiente para esta compra. Revisa el presupuesto disponible.")
 
 
-def _dispatch_purchase(db,user,purchase):
-    lines=_quoted_purchase(db,purchase)
+def _dispatch_purchase(db,user,purchase,*,planned_lines=None):
+    lines=_quoted_purchase(db,purchase) if planned_lines is None else planned_lines
     _check_purchase_funds(db,lines)
     at = stamp()
     db.executemany("""INSERT INTO g_receipts(item_id,line_id,supplier,qty_m,unit_cents,created,actor)
                       VALUES(?,?,?,?,?,?,?)""",
                    ((r["item_id"],r["id"],purchase["supplier"],r["qty_m"],r["unit_cents"],at,user["name"]) for r in lines))
+    for line in lines:
+        piece=dict(line).get("piece_milli")
+        if piece:
+            db.execute("UPDATE g_receipts SET piece_milli=? WHERE line_id=? AND approved_m IS NULL",(piece,line["id"]))
+    items = {r["item_id"] for r in lines}
+    for claim in _pending_replacements(db):
+        if claim["item_id"] in items and claim["supplier"].strip().lower()==purchase["supplier"].strip().lower():
+            db.execute("""INSERT INTO g_receipts(item_id,supplier,qty_m,unit_cents,created,actor,
+                             replacement_for,replacement_purchase_id,replacement_waste_id) VALUES(?,?,?,0,?,?,?,?,?)""",
+                       (claim["item_id"],purchase["supplier"],claim["remaining_m"],at,user["name"],claim.get("id"),purchase["id"],claim.get("waste_id")))
+            if claim.get("piece_milli"):
+                field="replacement_waste_id" if claim.get("waste_id") else "replacement_for"
+                db.execute(f"UPDATE g_receipts SET piece_milli=? WHERE {field}=? AND replacement_purchase_id=? AND approved_m IS NULL",
+                           (claim["piece_milli"],claim.get("waste_id") or claim["id"],purchase["id"]))
     db.execute("""UPDATE g_purchases SET status='Enviada',sent_at=?,sender=?,version=version+1,
                   reviewed_at=COALESCE(reviewed_at,?),reviewer=COALESCE(reviewer,?) WHERE id=?""",
                (at,user["name"],at,user["name"],purchase["id"]))
@@ -593,8 +953,142 @@ def _report(db, actor, scheduled, stocks=None, at=None):
         _put_lines(db,purchase_id,lines)
     report_id = db.execute("INSERT INTO g_reports(day,created,scheduled,purchase_id) OUTPUT INSERTED.id VALUES(?,?,?,?)",
                            (day,created,int(scheduled),purchase_id)).lastrowid
+    if purchase_id:
+        db.execute("UPDATE g_purchases SET shortage_report_id=? WHERE id=?",(report_id,purchase_id))
     db.executemany("INSERT INTO g_shortage VALUES(?,?,?,?,?)",((report_id,*s) for s in shortages))
     return report_id
+
+
+def _fair_shortage_quantities(lines,available):
+    """Raise coverage proportionally, then redistribute money left by indivisible units."""
+    limits=[line["needed_m"]//line["step_m"] for line in lines]
+    steps=[line["step_m"] for line in lines]
+    prices=[line["unit_cents"] for line in lines]
+    counts=[0]*len(lines)
+    active=[i for i,n in enumerate(limits) if n]
+    precision=10**12
+
+    def cost(i,count):
+        return _amount(steps[i]*count,prices[i])
+
+    while active and available>0:
+        low,high=0,precision
+        while low<high:
+            mid=(low+high+1)//2
+            extra=sum(cost(i,max(counts[i],limits[i]*mid//precision))-cost(i,counts[i]) for i in active)
+            if extra<=available:
+                low=mid
+            else:
+                high=mid-1
+        for i in active:
+            target=max(counts[i],limits[i]*low//precision)
+            available-=cost(i,target)-cost(i,counts[i])
+            counts[i]=target
+        next_active=[]
+        for i in sorted(active,key=lambda i:(Fraction(counts[i],limits[i]),cost(i,counts[i]+1)-cost(i,counts[i]))):
+            if counts[i]>=limits[i]:
+                continue
+            extra=cost(i,counts[i]+1)-cost(i,counts[i])
+            if extra<=available:
+                counts[i]+=1
+                available-=extra
+                if counts[i]<limits[i]:
+                    next_active.append(i)
+        active=next_active
+    return [count*step for count,step in zip(counts,steps)]
+
+
+def _shortage_quotes(db):
+    quotes={}
+    for row in db.execute("""SELECT c.supplier,c.areas,p.item_id,p.unit_cents,i.area
+        FROM g_supplier_prices p JOIN g_supplier_contacts c ON c.catalog_id=p.catalog_id
+        JOIN inv_items i ON i.id=p.item_id WHERE p.unit_cents IS NOT NULL ORDER BY p.unit_cents,c.supplier"""):
+        if row["area"] in json.loads(row["areas"]):
+            quotes.setdefault(row["item_id"],(row["supplier"],row["unit_cents"],"Catálogo"))
+    for row in db.execute("""SELECT r.item_id,r.supplier,r.unit_cents FROM g_receipts r
+        WHERE r.approved_m>0 AND r.unit_cents>0 AND NULLIF(LTRIM(RTRIM(r.supplier)),N'') IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM g_supplier_contacts c WHERE LOWER(c.supplier)=LOWER(r.supplier)
+                        AND c.account_email IS NOT NULL)
+        ORDER BY r.reviewed_at DESC,r.id DESC"""):
+        quotes.setdefault(row["item_id"],(row["supplier"],row["unit_cents"],"Última recepción"))
+    return quotes
+
+
+def _shortage_plan(db,user,p):
+    _require(user,"admin")
+    report=_one(db,"SELECT * FROM g_reports WHERE id=?",_int(p.get("id"),"informe",1))
+    linked=list(db.execute("SELECT * FROM g_purchases WHERE shortage_report_id=? ORDER BY id",(report["id"],)))
+    if any(row["sent_at"] is not None for row in linked):
+        raise ValueError("Este informe ya tiene una lista enviada a Recepción.")
+    draft=next((row for row in linked if row["status"]=="Borrador" and row["version"]==1 and not row["supplier"]),None)
+    if any(row["status"] in ("Borrador","Aprobada") and (not draft or row["id"]!=draft["id"]) for row in linked):
+        raise ValueError("El informe tiene una hoja editada. Revisa y envía esa hoja desde Compras.")
+    quotes=_shortage_quotes(db)
+    stock={row["id"]:row for row in inv.stock(db)}
+    incoming=defaultdict(int)
+    for item_id,qty in db.execute("SELECT item_id,SUM(qty_m) FROM g_receipts WHERE approved_m IS NULL AND (line_id IS NOT NULL OR replacement_purchase_id IS NOT NULL) GROUP BY item_id"):
+        incoming[item_id]=qty
+    entries=[]
+    for row in db.execute("SELECT item_id,available_m,suggested_m FROM g_shortage WHERE report_id=? ORDER BY item_id",(report["id"],)):
+        item=stock[row["item_id"]]
+        suggestion=row["suggested_m"]
+        need=min(suggestion,max(0,row["available_m"]+suggestion-round(item["available"]*1000)-incoming[item["id"]]))
+        factor=inv.recipe_grams_per_milli(item["unit"])
+        potato=inv.potato_quantity_step(item["name"],item["unit"])
+        piece=int(item["default_piece_grams"]/factor) if item["default_piece_grams"] and factor and not potato else None
+        _,size=inv.quantity_measure(item)
+        step=piece or (lcm(size or 1,potato) if potato else size)
+        if not step:
+            step=1 if inv.allows_decimal(item["name"]) or item["unit"].strip().casefold() in inv.SMALL_STOCK_UNITS else 1000
+        supplier,price,source=quotes.get(item["id"],("",0,""))
+        entries.append(dict(item_id=item["id"],item_name=item["name"],unit=item["unit"],
+            display_unit=(item["display_unit"] or "piezas") if piece else item["display_unit"],display_unit_milli=piece or item["display_unit_milli"],
+            suggested_m=suggestion,needed_m=need,step_m=step,piece_milli=piece,
+            supplier=supplier,unit_cents=price,source=source,qty_m=0,total_cents=0))
+    balance=max(0,budget(db)["available_cents"])
+    eligible=[line for line in entries if line["needed_m"] and line["supplier"]]
+    for line,qty in zip(eligible,_fair_shortage_quantities(eligible,balance)):
+        line.update(qty_m=qty,total_cents=_amount(qty,line["unit_cents"]))
+    day=inv.today()
+    total=sum(line["total_cents"] for line in entries)
+    planned=dict(day=day,lines=entries,total_cents=total,available_cents=balance,draft_id=draft["id"] if draft else None)
+    planned["signature"]=hashlib.sha256(json.dumps(planned,sort_keys=True).encode()).hexdigest()
+    return planned
+
+
+def _send_shortage_purchase(db,user,p):
+    plan=_shortage_plan(db,user,p)
+    if plan["signature"]!=p.get("signature"):
+        raise ValueError("La disponibilidad, los precios o el saldo cambiaron. Vuelve a abrir la propuesta.")
+    groups=defaultdict(list)
+    for line in plan["lines"]:
+        if line["qty_m"]:
+            groups[line["supplier"]].append(line)
+    if not groups:
+        raise ValueError("El informe no tiene cantidades que se puedan enviar con el saldo y las cotizaciones disponibles.")
+    report_id=_int(p.get("id"),"informe",1)
+    now=stamp()
+    day=plan["day"]
+    _require_current_lot(day)
+    purchases=[]
+    for supplier,lines in groups.items():
+        draft_id=plan["draft_id"] if not purchases else None
+        if draft_id:
+            db.execute("UPDATE g_purchases SET supplier=?,purchase_day=?,created=?,actor=? WHERE id=?",
+                       (supplier,day,now,user["name"],draft_id))
+            db.execute("DELETE FROM g_lines WHERE purchase_id=?",(draft_id,))
+            purchase_id=draft_id
+        else:
+            purchase_id=db.execute("""INSERT INTO g_purchases(origin,created,actor,supplier,status,purchase_day,shortage_report_id)
+                OUTPUT INSERTED.id VALUES(N'Faltantes',?,?,?,N'Borrador',?,?)""",(now,user["name"],supplier,day,report_id)).lastrowid
+        _put_lines(db,purchase_id,[(line["item_id"],line["qty_m"],line["unit_cents"]) for line in lines],
+                   {line["item_id"]:line["piece_milli"] for line in lines if line["piece_milli"]})
+        purchase=_one(db,"SELECT * FROM g_purchases WHERE id=?",purchase_id)
+        saved_lines=list(db.execute("SELECT * FROM g_lines WHERE purchase_id=?",(purchase_id,)))
+        _dispatch_purchase(db,user,purchase,planned_lines=saved_lines)
+        purchases.append(purchase_id)
+    db.execute("UPDATE g_reports SET purchase_id=? WHERE id=?",(purchases[0],report_id))
+    return dict(day=day,sent=len(purchases),total_cents=plan["total_cents"])
 
 
 def _configure_alerts(db, user, payload):
@@ -717,13 +1211,21 @@ def _record_cash_expense(db,user,payload,day):
 
 
 def act(db, user, action, payload):
+    if action=="gestion.preview_shortage_purchase":
+        return _shortage_plan(db,user,payload)
+    if action=="gestion.send_shortage_purchase":
+        return _send_shortage_purchase(db,user,payload)
     if action=="gestion.send_purchase_list":
         return _send_purchase_list(db,user,payload)
     handlers = {
         "gestion.configure_alerts":_configure_alerts,
         "gestion.receipt":_receipt, "gestion.receive":_receive, "gestion.resolve":_resolve,
-        "gestion.supplier_whatsapp":_save_supplier_whatsapp, "gestion.waste_cost":_set_waste_cost,
+        "gestion.supplier_resolution":_supplier_resolution,
+        "gestion.supplier_whatsapp":_save_supplier_whatsapp, "gestion.supplier_save":_save_supplier,
+        "gestion.supplier_price":_supplier_price,"gestion.register_supplier_items":_register_supplier_items,
+        "gestion.waste_cost":_set_waste_cost,
         "gestion.waste":_waste, "gestion.review_waste":_review_waste,
+        "gestion.answer_waste_supplier":_answer_waste_supplier,"gestion.undo_waste":_undo_waste,
         "gestion.purchase":_purchase, "gestion.edit_purchase":_edit_purchase,
         "gestion.decide":_decide, "gestion.reopen":_reopen_purchase, "gestion.dispatch":_dispatch,
     }
@@ -774,11 +1276,8 @@ def _with_code(row, prefix):
 
 
 def _receipt_loss_events(row):
-    expected, received, approved = row["qty_m"], row["received_m"], row["approved_m"]
-    # Las recepciones antiguas solo distinguían un rechazo completo de una diferencia parcial.
-    if received is None:
-        received = expected if approved == 0 else approved
-    rejected = min(expected, received) - approved
+    expected, approved = row["qty_m"], row["approved_m"]
+    rejected = _rejected_qty(row)
     if rejected <= 0:
         return []
     cost = _amount(rejected, row["unit_cents"])
@@ -794,6 +1293,11 @@ def _receipt_loss_events(row):
         reversal = dict(loss, day=row["reversal_day"] or row["closed"][:10], cost_cents=-cost,
                         reason=row["resolution"], reviewer=row["closer"], reversal=True)
         return [loss, reversal]
+    refund = dict(row).get("refund_cents")
+    if refund:
+        return [loss,dict(loss,day=row["refund_day"],cost_cents=-refund,
+                 reviewer=row["refund_actor"],reason=row["refund_reference"] or "Reembolso del proveedor",
+                 reversal=True,refund=True,committed_cents=0,purchase_expense_day=None)]
     return [loss]
 
 
@@ -802,6 +1306,11 @@ def state(db, user):
     receiving = user["role"] in {"admin","recepcion","caja"}
     result = {"receipts":[], "wastes":[], "incidents":[], "alerts":[], "purchases":[],
               "reports":[], "budget":None, "schedule":None}
+    if user["role"] in PURCHASE_ROLES:
+        result["suppliers"] = [dict(row,areas=json.loads(row["areas"])) for row in db.execute(
+            "SELECT supplier,whatsapp,areas,account_email FROM g_supplier_contacts ORDER BY supplier")]
+        for contact in result["suppliers"]:
+            contact["prices"]=_supplier_quotes(db,contact["supplier"])
     if user["role"] in ("admin","caja"):
         active_day=inv.business_day(db)
         result["registered_days"]=[dict(r) for r in db.execute("""WITH days(day) AS (
@@ -809,6 +1318,8 @@ def state(db, user):
             UNION SELECT COALESCE(expense_day,LEFT(reviewed_at,10)) FROM g_wastes WHERE status=N'Aprobada'
             UNION SELECT COALESCE(loss_day,LEFT(created,10)) FROM g_incidents
             UNION SELECT COALESCE(reversal_day,LEFT(closed,10)) FROM g_incidents WHERE decision=0
+            UNION SELECT refund_day FROM g_incidents
+            UNION SELECT replacement_day FROM g_receipts
             UNION SELECT COALESCE(s.cash_day,LEFT(o.paid_at,10)) FROM inv_sales s JOIN inv_orders o ON o.id=s.order_id
             UNION SELECT COALESCE(cash_day,LEFT(at,10)) FROM inv_returns UNION SELECT cash_day FROM sale_voids UNION SELECT cash_day FROM refund_reversals UNION SELECT CAST(? AS nvarchar(10)))
             SELECT days.day,d.opened_at,d.opened_by FROM days LEFT JOIN cash_days d ON days.day=d.day
@@ -819,18 +1330,22 @@ def state(db, user):
             SELECT w.id,w.lot_id,w.cost_cents,w.reason,w.reviewer,i.name AS item_name,
                    COALESCE(w.expense_day,LEFT(w.reviewed_at,10)) AS day
             FROM g_wastes w JOIN inv_items i ON i.id=w.item_id
-            WHERE w.status=N'Aprobada' ORDER BY day DESC,w.id DESC""")]
+            WHERE w.status=N'Aprobada' AND w.supplier_recognized=0 ORDER BY day DESC,w.id DESC""")]
         result["next_cash_expense_code"]=inv.public("BL",_next_cash_expense_number(db,active_day))
         result["receipt_losses"]=[]
     if receiving:
         for r in db.execute("""SELECT r.id,r.item_id,i.code item_code,i.name item_name,i.unit,i.display_unit,i.display_unit_milli,i.area,i.perishable,r.supplier,r.qty_m,
                 r.approved_m,r.received_m,r.reason,r.created,r.actor,r.reviewed_at,r.reviewer,r.unit_cents,r.version,
-                r.lot_id,l.expiry,k.purchase_id,COALESCE(p.purchase_day,LEFT(p.created,10)) purchase_day
+                r.lot_id,l.expiry,r.piece_milli,COALESCE(k.purchase_id,r.replacement_purchase_id) purchase_id,
+                COALESCE(p.purchase_day,LEFT(p.created,10)) purchase_day,r.replacement_for,r.replacement_waste_id,r.supplier_lot,
+                k.chicken_breast,k.chicken_leg
                 FROM g_receipts r JOIN inv_items i ON i.id=r.item_id
                 LEFT JOIN g_lines k ON k.id=r.line_id LEFT JOIN inv_lots l ON l.id=r.lot_id
-                LEFT JOIN g_purchases p ON p.id=k.purchase_id
+                LEFT JOIN g_purchases p ON p.id=COALESCE(k.purchase_id,r.replacement_purchase_id)
                 ORDER BY CASE WHEN r.approved_m IS NULL THEN 0 ELSE 1 END,r.id DESC"""):
             receipt = _with_code(r, "RC")
+            if receipt.get("piece_milli"):
+                receipt.update(display_unit=receipt["display_unit"] or "piezas",display_unit_milli=receipt["piece_milli"])
             expected, accepted = receipt.pop("qty_m"),receipt.pop("approved_m")
             received = receipt.pop("received_m")
             receipt["qty"] = inv.num(expected)
@@ -841,24 +1356,46 @@ def state(db, user):
             if not admin:
                 receipt.pop("unit_cents")
             result["receipts"].append(receipt)
+        recovered=defaultdict(list)
+        for row in db.execute("""SELECT replacement_for,approved_m,replacement_day,reviewer FROM g_receipts
+                                  WHERE replacement_for IS NOT NULL AND approved_m>0 ORDER BY id"""):
+            recovered[row["replacement_for"]].append(row)
         for r in db.execute("""SELECT p.id,p.receipt_id,r.item_id,k.purchase_id,COALESCE(c.purchase_day,LEFT(c.created,10)) purchase_day,
-                i.name item_name,i.unit,i.display_unit,i.display_unit_milli,r.supplier,contact.whatsapp,
+                i.code AS item_code,i.area,i.name item_name,i.unit,i.display_unit,i.display_unit_milli,r.supplier,contact.whatsapp,
+                r.supplier_lot,r.lot_id,lot.expiry,
                 r.qty_m,r.received_m,r.approved_m,r.reason,p.created,r.reviewer AS actor,r.unit_cents,p.loss_day,p.reversal_day,
-                p.resolution,p.closed,p.closer,p.decision,expense.day AS purchase_expense_day
+                p.resolution,p.closed,p.closer,p.decision,p.supplier_outcome,p.refund_cents,p.refund_day,p.refund_actor,p.refund_reference,
+                expense.day AS purchase_expense_day
                 FROM g_incidents p JOIN g_receipts r ON r.id=p.receipt_id
                 JOIN inv_items i ON i.id=r.item_id LEFT JOIN g_lines k ON k.id=r.line_id
                 LEFT JOIN g_purchases c ON c.id=k.purchase_id
+                LEFT JOIN inv_lots lot ON lot.id=r.lot_id
                 LEFT JOIN cash_expenses expense ON expense.purchase_id=k.purchase_id AND expense.void_at IS NULL
-                LEFT JOIN g_supplier_contacts contact ON contact.supplier=LOWER(LTRIM(RTRIM(r.supplier)))
+                LEFT JOIN g_supplier_contacts contact ON LOWER(contact.supplier)=LOWER(LTRIM(RTRIM(r.supplier)))
                 ORDER BY CASE WHEN p.closed IS NULL THEN 0 ELSE 1 END,p.id DESC"""):
             issue = _with_code(r,"INC")
+            paid = _rejected_qty(r)
+            issue["rejected_cost_cents"] = _amount(paid,r["unit_cents"]) if user["role"] in PURCHASE_ROLES else None
+            issue["recovered"] = inv.num(sum(x["approved_m"] for x in recovered[r["id"]]))
             if user["role"] in PURCHASE_ROLES:
-                result["receipt_losses"].extend(_receipt_loss_events(r))
+                events = _receipt_loss_events(r)
+                if events and recovered[r["id"]]:
+                    total = 0
+                    for delivery in recovered[r["id"]]:
+                        previous = total
+                        total += delivery["approved_m"]
+                        events.append(dict(events[0],day=delivery["replacement_day"],
+                            cost_cents=_amount(previous,r["unit_cents"])-_amount(total,r["unit_cents"]),
+                            reason="Reposición sin cargo recibida",reviewer=delivery["reviewer"],
+                            reversal=True,committed_cents=0,purchase_expense_day=None))
+                result["receipt_losses"].extend(events)
             for key in ("unit_cents","loss_day","reversal_day","purchase_expense_day"):
                 issue.pop(key)
             if user["role"] == "caja":
                 issue.pop("whatsapp",None)
             expected,received,approved = issue.pop("qty_m"),issue.pop("received_m"),issue.pop("approved_m")
+            issue.update(expected=inv.num(expected),received=None if received is None else inv.num(received),
+                         approved=inv.num(approved),claim_qty=inv.num(paid))
             issue["missing"] = None if received is None else inv.num(max(0,expected-received))
             issue["rejected"] = None if received is None else inv.num(received-approved)
             issue["kind"] = "Rechazo" if (received or 0) > approved or (received is None and approved == 0) else "Faltante"
@@ -867,12 +1404,25 @@ def state(db, user):
                                else "Resuelta" if issue["closed"] else "Pendiente")
             result["incidents"].append(issue)
     if user["role"] in WASTE_ROLES:
-        for r in db.execute("""SELECT w.*,i.name item_name,i.unit,i.display_unit,i.display_unit_milli,i.area FROM g_wastes w
-                  JOIN inv_items i ON i.id=w.item_id ORDER BY CASE WHEN w.status='Pendiente' THEN 0 ELSE 1 END,w.id DESC"""):
+        for r in db.execute("""SELECT w.*,i.name item_name,i.unit,i.display_unit,i.display_unit_milli,i.area,
+                  l.piece_milli,original.supplier AS claim_supplier,original.purchase_day AS claim_purchase_day,
+                  original.supplier_lot AS claim_supplier_lot,
+                  COALESCE((SELECT SUM(r.approved_m) FROM g_receipts r WHERE r.replacement_waste_id=w.id),0) AS replacement_received_m,
+                  CASE WHEN EXISTS (SELECT 1 FROM g_receipts r WHERE r.replacement_waste_id=w.id
+                                    AND ISNULL(r.approved_m,-1)<>0) THEN 1 ELSE 0 END AS replacement_sent
+                  FROM g_wastes w JOIN inv_items i ON i.id=w.item_id LEFT JOIN inv_lots l ON l.id=w.lot_id
+                  OUTER APPLY (SELECT TOP (1) r.supplier,r.supplier_lot,COALESCE(p.purchase_day,LEFT(p.created,10)) AS purchase_day
+                      FROM g_receipts r LEFT JOIN g_lines line ON line.id=r.line_id
+                      LEFT JOIN g_purchases p ON p.id=COALESCE(line.purchase_id,r.replacement_purchase_id)
+                      WHERE r.lot_id=COALESCE(l.source_lot_id,l.id) ORDER BY r.id DESC) original
+                  ORDER BY CASE WHEN w.status='Pendiente' THEN 0 ELSE 1 END,w.id DESC"""):
             if _accessible(user,r["area"]):
                 waste = _with_code(r,"ME")
+                if waste.get("piece_milli"):
+                    waste.update(display_unit=waste["display_unit"] or "piezas",display_unit_milli=waste["piece_milli"])
+                waste["replacement_complete"]=waste.get("replacement_received_m",0)>=waste["qty_m"]
                 waste["qty"] = inv.num(waste.pop("qty_m"))
-                waste.pop("cost_cents",None)
+                waste["has_cost"]=waste.pop("cost_cents",None) is not None
                 waste.pop("expense_day",None)
                 result["wastes"].append(waste)
     for r in db.execute("""SELECT a.id,a.kind,a.item_id,i.name item_name,i.area,a.message,a.created,a.closed
@@ -893,7 +1443,9 @@ def state(db, user):
         purchase.update(lines=[], total_cents=0)
         purchases[r["id"]] = purchase
     if purchases:
-        line_query = """SELECT l.purchase_id,l.item_id,i.name item_name,i.unit,i.display_unit,i.display_unit_milli,l.qty_m,l.unit_cents
+        line_query = """SELECT l.purchase_id,l.item_id,i.name item_name,i.unit,i.display_unit,i.display_unit_milli,l.qty_m,l.unit_cents,l.piece_milli,
+                               l.chicken_breast,l.chicken_leg,
+                               CASE WHEN EXISTS (SELECT 1 FROM inv_portion_groups g WHERE g.base_id=l.item_id) THEN 1 ELSE 0 END AS is_chicken_quarter
                         FROM g_lines l JOIN inv_items i ON i.id=l.item_id"""
         if not admin:
             line_query += " JOIN g_purchases p ON p.id=l.purchase_id WHERE p.assignee_id=?"
@@ -902,16 +1454,37 @@ def state(db, user):
             if purchase is None:
                 continue
             line = dict(r)
+            if line["piece_milli"]:
+                line.update(display_unit=line["display_unit"] or "piezas",display_unit_milli=line["piece_milli"])
             line["qty"] = inv.num(line.pop("qty_m"))
             line["total_cents"] = _amount(r["qty_m"],r["unit_cents"])
             purchase["lines"].append(line)
             purchase["total_cents"] += line["total_cents"]
+        if admin:
+            pending = _pending_replacements(db)
+            shipped = defaultdict(list)
+            for row in db.execute("""SELECT replacement_purchase_id,replacement_for,replacement_waste_id,item_id,qty_m FROM g_receipts
+                                      WHERE replacement_purchase_id IS NOT NULL
+                                      AND (replacement_waste_id IS NULL OR ISNULL(approved_m,-1)<>0) ORDER BY id"""):
+                shipped[row["replacement_purchase_id"]].append(dict(row,id=row["replacement_for"],waste_id=row["replacement_waste_id"],remaining_m=row["qty_m"]))
+            for purchase in purchases.values():
+                items = {line["item_id"]:line for line in purchase["lines"]}
+                claims = shipped[purchase["id"]] if purchase["sent_at"] else [
+                    claim for claim in pending
+                    if purchase["status"] in ("Borrador","Aprobada")
+                    and claim["supplier"].strip().lower()==(purchase["supplier"] or "").strip().lower()]
+                purchase["replacements"] = [dict(items[claim["item_id"]],qty=inv.num(claim["remaining_m"]),claim=claim.get("id"),waste_id=claim.get("waste_id"))
+                    for claim in claims if claim["item_id"] in items]
     result["purchases"] = list(purchases.values())
     if admin:
         result["budget"] = budget(db)
         result["schedule"] = _one(db,"SELECT run_time FROM g_settings WHERE id=1")[0]
         reports = {r["id"]:dict(_with_code(r,"INF"),count=0,lines=[]) for r in db.execute(
             "SELECT id,day,created,scheduled,purchase_id FROM g_reports ORDER BY id DESC")}
+        for purchase in purchases.values():
+            report=reports.get(purchase.get("shortage_report_id"))
+            if report and purchase["sent_at"]:
+                report.setdefault("sent_purchases",[]).append(purchase["code"])
         for r in db.execute("""SELECT s.*,i.name item_name,i.unit,i.display_unit,i.display_unit_milli FROM g_shortage s
                                JOIN inv_items i ON i.id=s.item_id ORDER BY i.name"""):
             report = reports[r["report_id"]]

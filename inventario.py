@@ -17,6 +17,7 @@ PREPARATION_AREAS = ("Brasas", "Parrillas", "Barra", "Orientales")
 INVENTORY_AREAS = (*PREPARATION_AREAS, "Limpieza y Atención")
 ATTENTION_AREA = "Atención"
 PAYMENT_METHODS = ("Efectivo", "Yape", "Tarjeta")
+DRINK_CATEGORY = "Tragos"
 SMALL_STOCK_UNITS = (
     dict.fromkeys(("kg","kgs","kilo","kilos","kilogramo","kilogramos"),"g")
     | dict.fromkeys(("l","lt","lts","litro","litros"),"mL")
@@ -92,6 +93,25 @@ def potato_quantity_step(name, unit):
     if SMALL_STOCK_UNITS.get(key)=="g":
         return 500
     return 500_000 if key in ("g","gramo","gramos") else 0
+
+
+def recipe_grams_per_milli(unit):
+    key=unit.strip().casefold()
+    if SMALL_STOCK_UNITS.get(key)=="g":
+        return Decimal(1)
+    if key in ("g","gramo","gramos"):
+        return Decimal("0.001")
+    return None
+
+
+def recipe_ingredient_quantity(item, quantity):
+    if isinstance(quantity,dict) and "grams" in quantity:
+        factor=recipe_grams_per_milli(item["unit"])
+        if factor is None or potato_quantity_step(item["name"],item["unit"]):
+            raise ValueError("Este insumo usa la unidad configurada en inventario.")
+        grams=_scaled(quantity["grams"],1,"Peso en gramos")
+        return _scaled(Decimal(grams)/factor,1,"Peso de la receta")
+    return item_quantity(item["name"],quantity,unit=item["unit"],item=item)
 
 
 def quantity_measure(item):
@@ -230,7 +250,7 @@ def _move(db, user, lot, delta, reason, ref):
                (movement,lot))
 
 
-def receive(db, user, item_id, qty_milli, expiry, reason, ref):
+def receive(db, user, item_id, qty_milli, expiry, reason, ref, *, cut=None, source_lot_id=None, piece_milli=None):
     item_id,qty_milli=porciones.resolve(db,item_id,qty_milli)
     item = _item(db, item_id)
     if not isinstance(qty_milli, int) or qty_milli <= 0:
@@ -238,12 +258,13 @@ def receive(db, user, item_id, qty_milli, expiry, reason, ref):
     expiry = _date(expiry) if expiry else None
     if (item["perishable"] and not expiry) or (expiry and expiry < today()):
         raise ValueError("El lote requiere una fecha de vencimiento vigente.")
-    lot = db.execute("INSERT INTO inv_lots(item_id,expiry) OUTPUT INSERTED.id VALUES(?,?)", (item["id"], expiry)).lastrowid
+    lot = db.execute("INSERT INTO inv_lots(item_id,expiry,chicken_cut,source_lot_id,piece_milli) OUTPUT INSERTED.id VALUES(?,?,?,?,?)",
+                     (item["id"], expiry, cut, source_lot_id,piece_milli)).lastrowid
     _move(db, user, lot, qty_milli, reason, ref)
     return lot
 
 
-def _plan(db, item_id, amount, lot_id=None, *, allow_partial=False):
+def _plan(db, item_id, amount, lot_id=None, *, allow_partial=False, cut=None, piece_milli=None):
     item = _item(db, item_id)
     if not isinstance(amount, int) or amount <= 0:
         raise ValueError("La salida debe ser mayor que cero.")
@@ -253,18 +274,32 @@ def _plan(db, item_id, amount, lot_id=None, *, allow_partial=False):
     if lot_id is not None:
         query += " AND id=?"
         args.append(_id(lot_id))
+    if cut=="unclassified":
+        query += " AND chicken_cut IS NULL"
+    elif cut:
+        query += " AND chicken_cut=?"
+        args.append(cut)
+    if piece_milli:
+        query += " AND piece_milli=?"
+        args.append(piece_milli)
+    elif piece_milli==0:
+        query += " AND piece_milli IS NULL"
     query += " ORDER BY CASE WHEN expiry IS NULL THEN 1 ELSE 0 END,expiry,id"
     left = amount
     result = []
     for lot in db.execute(query, args):
-        take = min(left, lot["free"])
+        free=lot["free"] if not piece_milli else lot["free"]//piece_milli*piece_milli
+        take = min(left, free)
+        if not take:
+            continue
         result.append((lot["id"], take, lot["expiry"]))
         left -= take
         if not left:
             return result
     if allow_partial:
         return result
-    raise ValueError(f"Stock insuficiente de {item['name']}. Faltan {num(left):g} {item['unit']}.")
+    label=f" · {porciones.CUT_LABELS.get(cut,'Sin clasificar')}" if cut else ""
+    raise ValueError(f"Stock insuficiente de {item['name']}{label}. Faltan {num(left):g} {item['unit']}.")
 
 
 def withdraw(db, user, item_id, qty_milli, reason, ref, lot_id=None):
@@ -273,6 +308,59 @@ def withdraw(db, user, item_id, qty_milli, reason, ref, lot_id=None):
     for lot, amount, _ in plan:
         _move(db, user, lot, -amount, reason, ref)
     return plan
+
+
+def _split_chicken_lot(db,user,p):
+    _role(user,"admin","area")
+    return _classify_chicken_cuts(db,user,_id(p.get("lot_id")),p)
+
+
+def _receive_chicken_cuts(db,user,p):
+    _role(user,"admin")
+    item_id=_id(p.get("item_id"))
+    if not db.execute("SELECT 1 FROM inv_portion_groups WHERE base_id=?",(item_id,)).fetchone():
+        raise ValueError("Selecciona el insumo que almacena los cuartos de pollo.")
+    parts={cut:_scaled(p.get(cut),1,"Cuartos de "+cut,low=0) for cut in ("pecho","pierna")}
+    lot=receive(db,user,item_id,sum(parts.values())*1000,p.get("expiry"),"Entrada de pollo por cortes","Inventario")
+    return _classify_chicken_cuts(db,user,lot,parts)
+
+
+def _classify_chicken_cuts(db,user,lot_id,parts):
+    lot=db.execute("""SELECT l.* FROM inv_lots l JOIN inv_portion_groups g ON g.base_id=l.item_id
+                       WHERE l.id=?""",(lot_id,)).fetchone()
+    if not lot or lot["chicken_cut"]:
+        raise ValueError("Selecciona un lote de pollo pendiente de clasificar.")
+    item=_item(db,lot["item_id"])
+    if user["role"]!="recepcion":
+        _in_area(user,item["area"])
+    quantities={cut:_scaled(parts.get(cut,0),1,"Cuartos de "+cut,low=0)*1000 for cut in ("pecho","pierna")}
+    total=sum(quantities.values())
+    if not total:
+        raise ValueError("Ingresa una cantidad entera de cuartos de pecho o pierna.")
+    if (lot["expiry"] and lot["expiry"]<today()) or total>lot["physical"]-lot["reserved"]:
+        raise ValueError("La cantidad supera los cuartos disponibles de este lote.")
+    reference=public("LT",lot["id"])
+    _move(db,user,lot["id"],-total,"Clasificación de cortes",reference)
+    return {"lots":[receive(db,user,item["id"],amount,lot["expiry"],"Clasificación de cortes",reference,
+                            cut=cut,source_lot_id=lot["id"]) for cut,amount in quantities.items() if amount]}
+
+
+def _classify_piece_weight(db,user,p):
+    _role(user,"admin","area")
+    lot=db.execute("SELECT * FROM inv_lots WHERE id=?",(_id(p.get("lot_id")),)).fetchone()
+    if not lot or lot["piece_milli"] is not None:
+        raise ValueError("Selecciona un lote pendiente de clasificar por peso.")
+    item=_item(db,lot["item_id"])
+    _in_area(user,item["area"])
+    weight=recipe_ingredient_quantity(item,{"grams":p.get("grams")})
+    count=_scaled(p.get("count"),1,"Número de piezas",high=100000)
+    amount=weight*count
+    if amount>lot["physical"]-lot["reserved"] or (lot["expiry"] and lot["expiry"]<today()):
+        raise ValueError("El peso supera las existencias libres del lote.")
+    ref=public("LT",lot["id"])
+    _move(db,user,lot["id"],-amount,"Clasificación por peso",ref)
+    return {"lot_id":receive(db,user,item["id"],amount,lot["expiry"],"Clasificación por peso",ref,
+                             source_lot_id=lot["source_lot_id"] or lot["id"],piece_milli=weight)}
 
 
 def _event(db, user, order_id, action, reason=""):
@@ -308,12 +396,12 @@ def expire(db):
 def stock(db):
     result = []
     rows = db.execute("""SELECT i.id,i.code,i.name,i.area,i.unit,i.min_qty,i.warn_days,i.perishable,i.transformable,
-                         i.display_unit,i.display_unit_milli,
+                         i.display_unit,i.display_unit_milli,i.default_piece_grams,
                          COALESCE(SUM(l.physical),0) AS physical,COALESCE(SUM(l.reserved),0) AS reserved,
                          COALESCE(SUM(CASE WHEN l.expiry IS NULL OR l.expiry>=? THEN l.physical-l.reserved ELSE 0 END),0) AS available
                          FROM inv_items i LEFT JOIN inv_lots l ON l.item_id=i.id
                          GROUP BY i.id,i.code,i.name,i.area,i.unit,i.min_qty,i.warn_days,i.perishable,i.transformable,
-                                  i.display_unit,i.display_unit_milli ORDER BY i.name""",
+                                  i.display_unit,i.display_unit_milli,i.default_piece_grams ORDER BY i.name""",
                       (today(),))
     for row in rows:
         item = dict(row)
@@ -321,6 +409,30 @@ def stock(db):
             item[k] = num(item[k])
         result.append(item)
     porciones.project(db,result)
+    by_id={item["id"]:item for item in result}
+    for item_id, in db.execute("SELECT DISTINCT manual_stock_item_id FROM inv_products WHERE manual_stock_item_id IS NOT NULL"):
+        by_id[item_id]["manual_bar_stock"]=True
+    for item_id, in db.execute("SELECT base_id FROM inv_portion_groups"):
+        by_id[item_id]["chicken_parts"]={"pecho":0,"pierna":0}
+    for item_id,cut,amount in db.execute("""SELECT item_id,chicken_cut,SUM(physical-reserved) FROM inv_lots
+            WHERE chicken_cut IS NOT NULL AND (expiry IS NULL OR expiry>=?) GROUP BY item_id,chicken_cut""",(today(),)):
+        if "chicken_parts" in by_id[item_id]:
+            by_id[item_id]["chicken_parts"][cut]=num(amount)
+    for item in result:
+        if item.get("factor")==4:
+            base=by_id[item["base_id"]]
+            parts=base["chicken_parts"]
+            item["available"]=int(base["available"]-sum(parts.values()))//4+int(min(parts.values()))//2
+    for item_id,piece,count,amount in db.execute("""SELECT item_id,piece_milli,SUM((physical-reserved)/piece_milli),
+                SUM(physical-reserved) FROM inv_lots WHERE piece_milli IS NOT NULL AND physical>reserved
+                AND (expiry IS NULL OR expiry>=?) GROUP BY item_id,piece_milli""",(today(),)):
+        item=by_id[item_id]
+        item.setdefault("piece_stock",{})[piece]=count
+        item["classified_weight"]=item.get("classified_weight",0)+amount
+    for item_id,piece in db.execute("""SELECT DISTINCT item_id,piece_milli FROM inv_lots
+            WHERE piece_milli IS NOT NULL AND physical>=piece_milli AND (expiry IS NULL OR expiry>=?)
+            ORDER BY item_id,piece_milli""",(today(),)):
+        by_id[item_id].setdefault("piece_sizes",[]).append(piece)
     return result
 
 
@@ -336,8 +448,14 @@ def batches(db):
 
 
 def net_sales(db):
-    return db.execute("""SELECT COALESCE(SUM(l.price*(l.qty-l.refunded)),0) FROM inv_lines l
-                        JOIN inv_orders o ON o.id=l.order_id WHERE o.paid_at IS NOT NULL AND o.status<>'Anulada'""").fetchone()[0]
+    return db.execute("""SELECT COALESCE(SUM(o.delivery_cents+products.cents-credits.cents),0)
+                        FROM inv_orders o
+                        CROSS APPLY (SELECT COALESCE(SUM(l.price*(l.qty-l.refunded)),0) AS cents
+                                     FROM inv_lines l WHERE l.order_id=o.id) products
+                        CROSS APPLY (SELECT COALESCE(SUM(r.delivery_cents),0) AS cents FROM inv_returns r
+                                     LEFT JOIN refund_reversals v ON v.return_id=r.id
+                                     WHERE r.order_id=o.id AND v.return_id IS NULL) credits
+                        WHERE o.paid_at IS NOT NULL AND o.status<>'Anulada'""").fetchone()[0]
 
 
 def _next_item_code(db,number):
@@ -351,6 +469,8 @@ def _next_item_code(db,number):
 def _set_item_area(db, item, area):
     if area == item["area"]:
         return
+    if item["area"]=="Barra" and _manual_bar_item(db,item["id"]):
+        raise ValueError("Mantén en Barra los insumos que están vinculados a Tragos.")
     base_id, _ = porciones.resolve(db, item["id"], 0)
     db.execute("""UPDATE inv_items SET area=? WHERE id=? OR id IN
                   (SELECT item_id FROM inv_stock_equivalents WHERE base_id=?)""",
@@ -368,9 +488,10 @@ def _save_item(db, user, p):
     warn_days=_scaled(p.get("warn_days",3),1,"Días de aviso",0,3650)
     perishable=_bool(p.get("perishable"))
     transformable=_bool(p.get("transformable"))
-    if item and db.execute("SELECT 1 FROM inv_stock_equivalents WHERE item_id=? OR base_id=?",(item["id"],item["id"])).fetchone():
-        if (unit,perishable)!=(item["unit"],item["perishable"]):
-            raise ValueError("El stock compartido debe conservar su unidad y tipo de vencimiento.")
+    weighing=p.get("weighing")
+    if "weighing" in p and weighing not in ("weighed","unweighed"):
+        raise ValueError("Elige Con peso o Sin pesar.")
+    grams=_scaled(p.get("default_piece_grams"),1,"Peso por unidad (g)",high=1_000_000) if weighing=="weighed" else None
     code=p.get("code")
     if code:
         code=_text(code,"código",32)
@@ -378,18 +499,26 @@ def _save_item(db, user, p):
             code=code.upper()
         if len(code)>32:
             raise ValueError("El código admite hasta 32 caracteres.")
-        if db.execute("SELECT 1 FROM inv_items WHERE code=? AND id<>?",(code,item["id"] if item else 0)).fetchone():
+        if (not item or code!=item["code"]) and db.execute("SELECT 1 FROM inv_items WHERE code=? AND id<>?",(code,item["id"] if item else 0)).fetchone():
             raise ValueError("Ya existe un insumo con ese código.")
     if item:
         if unit!=item["unit"] and quantity_measure(item)[1]:
             raise ValueError("Cambia la presentación desde Cambiar unidad.")
-        if (unit != item["unit"] or perishable != item["perishable"]) and db.execute(
-            "SELECT 1 FROM inv_lots WHERE item_id=? UNION SELECT 1 FROM inv_recipes WHERE item_id=? UNION SELECT 1 FROM inv_rules WHERE source_id=? OR target_id=?",
-            (item["id"],)*4).fetchone():
-            raise ValueError("El insumo tiene lotes o recetas. Conserva su unidad y tipo de vencimiento.")
+        if unit != item["unit"] and db.execute("""SELECT 1 FROM inv_lots WHERE item_id=?
+            UNION SELECT 1 FROM inv_recipes WHERE item_id=?
+            UNION SELECT 1 FROM inv_rules WHERE source_id=? OR target_id=?
+            UNION SELECT 1 FROM inv_stock_equivalents WHERE item_id=? OR base_id=?
+            UNION SELECT 1 FROM g_lines WHERE item_id=?
+            UNION SELECT 1 FROM g_receipts WHERE item_id=?
+            UNION SELECT 1 FROM g_supplier_prices WHERE item_id=?""",(item["id"],)*9).fetchone():
+            raise ValueError("La unidad de referencia sostiene cantidades o precios registrados. Usa Cambiar unidad para ajustar su presentación.")
         code=code or item["code"]
         db.execute("UPDATE inv_items SET code=?,name=?,unit=?,min_qty=?,warn_days=?,perishable=?,transformable=? WHERE id=?",
                    (code,name,unit,min_qty,warn_days,perishable,transformable,item["id"]))
+        if perishable!=item["perishable"]:
+            base_id,_=porciones.resolve(db,item["id"],0)
+            db.execute("""UPDATE inv_items SET perishable=? WHERE id=? OR id IN
+                          (SELECT item_id FROM inv_stock_equivalents WHERE base_id=?)""",(perishable,base_id,base_id))
         _set_item_area(db, item, area)
         saved_id=item["id"]
     else:
@@ -398,11 +527,13 @@ def _save_item(db, user, p):
         # La columna histórica de SQL Server sigue siendo obligatoria.
         db.execute("""INSERT INTO inv_items(id,code,name,category,area,unit,min_qty,warn_days,perishable,transformable)
                       VALUES(?,?,?,N'',?,?,?,?,?,?)""",(saved_id,code,name,area,unit,min_qty,warn_days,perishable,transformable))
+    if weighing is not None:
+        db.execute("UPDATE inv_items SET default_piece_grams=? WHERE id=?",(grams,saved_id))
     transform_now=_bool(p.get("transform_now",False))
     if transform_now and not p.get("target_id"):
         raise ValueError("Selecciona el producto resultante antes de transformar.")
     result={"id":saved_id,"code":code}
-    if p.get("target_id"):
+    if transformable and p.get("target_id"):
         rule=_rule(db,user,{"source_id":saved_id,"target_id":p["target_id"],
                            "source_qty":p.get("source_qty"),"target_qty":p.get("target_qty")})
         if transform_now:
@@ -439,6 +570,8 @@ def _menu_category(db,user,p):
     _role(user,"admin")
     name=_text(p.get("name"),"categoría",120)
     old=p.get("previous")
+    if old and str(old).strip().casefold()==DRINK_CATEGORY.casefold():
+        raise ValueError("Tragos es la categoría de bebidas con stock manual.")
     if db.execute("SELECT name FROM menu_categories WHERE name=? UNION SELECT category FROM inv_products WHERE category=?",(name,name)).fetchone():
         raise ValueError("Ya existe esa categoría.")
     if old:
@@ -450,26 +583,81 @@ def _menu_category(db,user,p):
     return {}
 
 
+def default_direct_delivery(name, area):
+    return area == "Barra" and bool(re.search(
+        r"\b(?:gaseosas?|cervezas?|aguas?|coca[\s-]*cola|inca[\s-]*kola|fanta|sprite|pepsi)\b",
+        name, re.IGNORECASE))
+
+
+def _recipe_inventory_weight(db,item,qty):
+    piece=_scaled(qty.get("inventory_piece"),1,"Peso por pieza")
+    factor=recipe_grams_per_milli(item["unit"])
+    if factor is None or potato_quantity_step(item["name"],item["unit"]):
+        raise ValueError("El insumo utiliza la unidad de la receta configurada.")
+    grams=dict(item).get("default_piece_grams")
+    default_piece=int(grams/factor) if grams else None
+    if piece!=default_piece and not db.execute("""SELECT 1 FROM inv_lots WHERE item_id=? AND piece_milli=?
+        AND physical>=piece_milli AND (expiry IS NULL OR expiry>=?)""",(item["id"],piece,today())).fetchone():
+        raise ValueError("Selecciona un peso registrado en Inventario para este insumo.")
+    return piece*_scaled(qty.get("count"),1,"Cantidad de piezas",high=1_000_000_000//piece),piece
+
+
+def _manual_bar_item(db,item_id):
+    return db.execute("SELECT TOP(1) 1 FROM inv_products WHERE manual_stock_item_id=?",(item_id,)).fetchone() is not None
+
+
 def _save_product(db, user, p, *, demo=False):
     _role(user, "admin")
     name = _text(p.get("name"), "nombre")
     cat = _text(p.get("category"), "categoría")
+    manual_drink=cat.casefold()==DRINK_CATEGORY.casefold()
+    manual_item=None
+    prod=_id(p["id"]) if p.get("id") else None
+    recipe=p.get("recipe",[])
+    if manual_drink:
+        cat=DRINK_CATEGORY
+        if not p.get("manual_stock_item_id"):
+            raise ValueError("Selecciona el insumo de Barra que se descontará manualmente.")
+        item=_item(db,p["manual_stock_item_id"])
+        manual_item=item["id"]
+        if item["area"]!="Barra":
+            raise ValueError("El insumo de un trago debe estar en Barra.")
+        if db.execute("""SELECT 1 FROM inv_recipes WHERE item_id=? AND product_id<>?
+                         UNION ALL SELECT 1 FROM inv_rules WHERE source_id=? OR target_id=?
+                         UNION ALL SELECT 1 FROM inv_stock_equivalents WHERE item_id=? OR base_id=?""",
+                      (manual_item,prod or 0,manual_item,manual_item,manual_item,manual_item)).fetchone():
+            raise ValueError("Selecciona un insumo de Barra sin recetas automáticas ni equivalencias.")
+        if recipe:
+            raise ValueError("Vincula el insumo en Stock manual de Barra.")
+    elif not isinstance(recipe,list) or not 1<=len(recipe)<=100:
+        raise ValueError("Agrega entre uno y cien insumos a la receta.")
     if not db.execute("SELECT name FROM menu_categories WHERE name=?",(cat,)).fetchone():
         db.execute("INSERT INTO menu_categories(name) VALUES(?)",(cat,))
     price = _scaled(p.get("price"), 100, "Precio", high=100_000_000)
-    area = _prep_area(p.get("prep_area") or _default_prep_area(cat))
-    recipe = p.get("recipe")
-    if not isinstance(recipe,list) or not 1<=len(recipe)<=100:
-        raise ValueError("Agrega entre uno y cien insumos a la receta.")
+    area = "Barra" if manual_drink else _prep_area(p.get("prep_area") or _default_prep_area(cat))
+    method = p.get("delivery_method", "auto")
+    if method not in ("auto", "preparation", "direct"):
+        raise ValueError("Selecciona una forma de entrega válida.")
+    direct = default_direct_delivery(name, area) or method == "direct"
+    if direct and area != "Barra":
+        raise ValueError("La entrega directa del mesero corresponde al área de Barra.")
+    if not isinstance(recipe,list):
+        raise ValueError("Revisa los insumos de la receta.")
     previous={}
-    if p.get("id"):
-        prod = _id(p["id"])
-        previous=dict(db.execute("SELECT item_id,amount FROM inv_recipes WHERE product_id=?",(prod,)))
-        if not db.execute("UPDATE inv_products SET name=?,category=?,price=?,prep_area=? WHERE id=?", (name,cat,price,area,prod)).rowcount:
+    if prod:
+        old=db.execute("SELECT manual_stock_item_id FROM inv_products WHERE id=? AND parent_product_id IS NULL AND archived=0",(prod,)).fetchone()
+        if not old:
             raise ValueError("El producto no existe.")
+        if old[0]!=manual_item and db.execute("""SELECT TOP(1) 1 FROM inv_lines l JOIN inv_orders o ON o.id=l.order_id
+                    WHERE l.product_id=? AND o.status IN ('Reservado','Por revisar')""",(prod,)).fetchone():
+            raise ValueError("Cierra las comandas abiertas con este producto antes de cambiar su control de stock.")
+        previous=dict(db.execute("SELECT item_id,amount FROM inv_recipes WHERE product_id=?",(prod,)))
+        db.execute("UPDATE inv_products SET name=?,category=?,price=?,prep_area=?,direct_delivery=?,manual_stock_item_id=? WHERE id=?",
+                   (name,cat,price,area,direct,manual_item,prod))
         db.execute("DELETE FROM inv_recipes WHERE product_id=?", (prod,))
     else:
-        prod = db.execute("INSERT INTO inv_products(name,category,price,prep_area) OUTPUT INSERTED.id VALUES(?,?,?,?)", (name,cat,price,area)).lastrowid
+        prod = db.execute("""INSERT INTO inv_products(name,category,price,prep_area,direct_delivery,manual_stock_item_id)
+                            OUTPUT INSERTED.id VALUES(?,?,?,?,?,?)""",(name,cat,price,area,direct,manual_item)).lastrowid
     added = set()
     for row in recipe:
         if not isinstance(row,dict):
@@ -477,14 +665,34 @@ def _save_product(db, user, p, *, demo=False):
         ingredient = _item(db,row.get("item_id"))
         quantity=row.get("qty")
         measured=isinstance(quantity,dict)
-        requested=item_quantity(ingredient["name"],quantity,unit=ingredient["unit"],item=ingredient) if measured else qty(quantity)
+        old_amount=previous.get(ingredient["id"])
+        piece=None
+        if measured and "inventory_piece" in quantity:
+            requested,piece=_recipe_inventory_weight(db,ingredient,quantity)
+        else:
+            requested=recipe_ingredient_quantity(ingredient,quantity) if measured else qty(quantity)
+            if measured and "grams" in quantity:
+                has_inventory_weight=dict(ingredient).get("default_piece_grams") or db.execute("""SELECT 1 FROM inv_lots
+                    WHERE item_id=? AND piece_milli IS NOT NULL AND physical>=piece_milli AND (expiry IS NULL OR expiry>=?)""",
+                    (ingredient["id"],today())).fetchone()
+                if has_inventory_weight and requested!=old_amount:
+                    raise ValueError("Este insumo ya tiene pesos en Inventario. Selecciona uno en la receta.")
         item,amount=porciones.resolve(db,ingredient["id"],requested)
+        if _manual_bar_item(db,item):
+            raise ValueError("Un insumo de Tragos con stock manual no puede entrar en una receta automática.")
         if not measured and not demo and previous.get(item)!=amount:
             check_item_quantity(ingredient["name"],requested,unit=ingredient["unit"],item=ingredient)
         if item in added:
             raise ValueError("Agrupa las cantidades del mismo insumo en una línea de receta.")
         added.add(item)
-        db.execute("INSERT INTO inv_recipes VALUES(?,?,?)",(prod,item,amount))
+        if row.get("exact_weight") is True:
+            if not isinstance(quantity,dict) or "grams" not in quantity or item!=ingredient["id"]:
+                raise ValueError("Indica el peso en gramos de la pieza que se sirve en este plato.")
+            piece=amount
+        if piece and item!=ingredient["id"]:
+            raise ValueError("El peso debe corresponder al insumo que se reserva.")
+        db.execute("INSERT INTO inv_recipes(product_id,item_id,amount,piece_milli) VALUES(?,?,?,?)",(prod,item,amount,piece))
+    porciones.sync_cuts(db,prod)
     return {"id":prod,"code":public("PR",prod)}
 
 
@@ -492,6 +700,8 @@ def _rule(db,user,p):
     _role(user,"admin")
     source = _item(db,p.get("source_id"))
     target = _item(db,p.get("target_id"))
+    if _manual_bar_item(db,source["id"]) or _manual_bar_item(db,target["id"]):
+        raise ValueError("Los insumos de Tragos se gestionan directamente desde el inventario de Barra.")
     if source["id"]==target["id"] or not source["transformable"]:
         raise ValueError("Selecciona un insumo transformable y un producto de destino diferente.")
     existing=db.execute("SELECT source_qty,target_qty FROM inv_rules WHERE source_id=? AND target_id=?",
@@ -505,6 +715,20 @@ def _rule(db,user,p):
         db.execute("INSERT INTO inv_rules(source_qty,target_qty,source_id,target_id) VALUES(?,?,?,?)",values)
     key=db.execute("SELECT id FROM inv_rules WHERE source_id=? AND target_id=?",(source["id"],target["id"])).fetchone()[0]
     return {"id":key,"code":public("EQ",key)}
+
+
+def _archive_product(db,user,p):
+    _role(user,"admin")
+    product_id=_id(p.get("id"))
+    if not db.execute("SELECT 1 FROM inv_products WHERE id=? AND parent_product_id IS NULL",(product_id,)).fetchone():
+        raise ValueError("Selecciona un producto de la carta.")
+    if db.execute("""SELECT TOP(1) 1 FROM inv_lines l JOIN inv_orders o ON o.id=l.order_id
+                     JOIN inv_products p ON p.id=l.product_id
+                     WHERE o.status IN ('Reservado','Por revisar') AND (p.id=? OR p.parent_product_id=?)""",
+                  (product_id,product_id)).fetchone():
+        raise ValueError("El producto está en una comanda abierta. Cierra la comanda o retira el detalle antes de eliminarlo.")
+    db.execute("UPDATE inv_products SET archived=1 WHERE id=? OR parent_product_id=?",(product_id,product_id))
+    return {"id":product_id}
 
 
 def _transform(db,user,p):
@@ -525,7 +749,13 @@ def _transform(db,user,p):
     if p.get("expiry"):
         dates.append(_date(p["expiry"]))
     expiry = min(dates) if dates else None
-    dest = receive(db,user,target["id"],r["target_qty"]*times,expiry,"Transformación · preparado",ref)
+    result_amount=r["target_qty"]*times
+    base,base_amount=porciones.resolve(db,target["id"],result_amount)
+    if base!=target["id"] and base_amount==result_amount*4 and result_amount%1000==0:
+        lots=[receive(db,user,base,base_amount//2,expiry,"Transformación · preparado",ref,cut=cut)
+              for cut in ("pecho","pierna")]
+        return {"lot_id":lots[0],"lots":lots}
+    dest = receive(db,user,target["id"],result_amount,expiry,"Transformación · preparado",ref)
     return {"lot_id":dest}
 
 
@@ -625,6 +855,27 @@ def _retire_detail(db,order,number):
                   WHERE d.order_id=? AND d.detail_no=?""",(order,number))
 
 
+def _order_cut_plan(db, product, item, amount, unit_amount, *, piece_milli=None):
+    if piece_milli:
+        return _plan(db,item,amount,piece_milli=piece_milli)
+    recipe_item=db.execute("""SELECT p.chicken_cut FROM inv_products p CROSS JOIN inv_portion_groups g
+                               WHERE p.id=? AND g.base_id=?""",(product,item)).fetchone()
+    cut=recipe_item[0] if recipe_item else None
+    if cut:
+        return [lot for part, quantity in porciones.cut_quantities(cut,amount)
+                for lot in _plan(db,item,quantity,cut=part)]
+    if recipe_item and unit_amount==4000:
+        unclassified=_plan(db,item,amount,allow_partial=True,cut="unclassified")
+        whole=(sum(n for _,n,_ in unclassified)//4000)*4000
+        plan=_plan(db,item,whole,cut="unclassified") if whole else []
+        rest=(amount-whole)//2
+        if rest:
+            for part in ("pecho","pierna"):
+                plan.extend(_plan(db,item,rest,cut=part))
+        return plan
+    return _plan(db,item,amount,piece_milli=0)
+
+
 def _reserve_lines(db,order,requested,old_lines,status):
     unchanged=set()
     # Primero libera todas las líneas retiradas o editadas para que los cambios
@@ -636,23 +887,28 @@ def _reserve_lines(db,order,requested,old_lines,status):
         _release(db,order,product_id)
         if product_id not in requested:
             db.execute("DELETE FROM inv_lines WHERE order_id=? AND product_id=?",(order,product_id))
-    for product_id,n in requested.items():
+    variants={r[0] for r in db.execute("SELECT id FROM inv_products WHERE parent_product_id IS NOT NULL")}
+    for product_id,n in sorted(requested.items(),key=lambda entry:entry[0] not in variants):
         if product_id in unchanged:
             continue
         if product_id in old_lines:
             db.execute("UPDATE inv_lines SET qty=? WHERE order_id=? AND product_id=?",(n,order,product_id))
         else:
-            inserted=db.execute("""INSERT INTO inv_lines(order_id,product_id,name,qty,price)
-                                   SELECT ?,id,name,?,price FROM inv_products WHERE id=?""",(order,n,product_id))
+            inserted=db.execute("""INSERT INTO inv_lines(order_id,product_id,name,qty,price,stock_manually_managed)
+                                   SELECT ?,id,name,?,price,CASE WHEN manual_stock_item_id IS NULL THEN 0 ELSE 1 END
+                                   FROM inv_products WHERE id=? AND archived=0""",(order,n,product_id))
             if not inserted.rowcount:
                 raise ValueError("No se encontró uno de los productos del pedido.")
-            db.execute("""INSERT INTO inv_line_recipes(order_id,product_id,item_id,amount)
-                          SELECT ?,product_id,item_id,amount FROM inv_recipes WHERE product_id=?""",(order,product_id))
-        recipe=db.execute("SELECT item_id,amount FROM inv_line_recipes WHERE order_id=? AND product_id=?",(order,product_id)).fetchall()
+            db.execute("""INSERT INTO inv_line_recipes(order_id,product_id,item_id,amount,piece_milli)
+                          SELECT ?,product_id,item_id,amount,piece_milli FROM inv_recipes WHERE product_id=?""",(order,product_id))
+        recipe=db.execute("SELECT item_id,amount,piece_milli FROM inv_line_recipes WHERE order_id=? AND product_id=?",(order,product_id)).fetchall()
         if not recipe:
+            if db.execute("SELECT 1 FROM inv_lines WHERE order_id=? AND product_id=? AND stock_manually_managed=1",
+                          (order,product_id)).fetchone():
+                continue
             raise ValueError("Esta línea no tiene una receta registrada. Revisa el producto de la carta.")
-        for item, amount in recipe:
-            for lot,take,_ in _plan(db,item,amount*n):
+        for item, amount, piece in recipe:
+            for lot,take,_ in _order_cut_plan(db,product_id,item,amount*n,amount,piece_milli=piece):
                 db.execute("UPDATE inv_lots SET reserved=reserved+? WHERE id=?", (take,lot))
                 db.execute("INSERT INTO inv_alloc(order_id,product_id,lot_id,amount) VALUES(?,?,?,?)",(order,product_id,lot,take))
 
@@ -662,8 +918,15 @@ def _save_order(db,user,p,*,exchange=False):
     confirm_changes=p.get("confirm_changes") is True
     if confirm_changes and (exchange or not p.get("id")):
         raise ValueError("Registra la comanda antes de enviarla a preparación.")
-    number_table = None if exchange else _table_number(p.get("table_number", p.get("table_name")))
-    table = _text(p.get("table_name"), "mesa o referencia", 60) if exchange else f"Mesa {number_table}"
+    o=_get_order(db,p) if p.get("id") else None
+    previous=dict(o) if o else {}
+    delivery=not exchange and _bool(p.get("delivery",bool(previous.get("delivery_driver"))))
+    driver=_text(p.get("delivery_driver",previous.get("delivery_driver")),"motorizado",80) if delivery else None
+    address=p.get("delivery_address",previous.get("delivery_address")) if delivery else None
+    address=_text(address,"dirección de entrega",200) if address else None
+    fee=_scaled(p.get("delivery_price",previous.get("delivery_cents",0)/100),100,"Precio de delivery",low=0) if delivery else 0
+    number_table = None if exchange or delivery else _table_number(p.get("table_number", p.get("table_name")))
+    table = _text(p.get("table_name"), "mesa o referencia", 60) if exchange else "Delivery" if delivery else f"Mesa {number_table}"
     rows = p.get("lines")
     if not isinstance(rows,list) or (not rows and (not p.get("id") or exchange)):
         raise ValueError("Selecciona al menos un producto.")
@@ -676,10 +939,11 @@ def _save_order(db,user,p,*,exchange=False):
         if "detail_no" in line:
             line["detail_no"]=_id(line["detail_no"])
         requested[product_id]=requested.get(product_id,0)+line["qty"]
+    cut_parents={r[0] for r in db.execute("SELECT DISTINCT parent_product_id FROM inv_products WHERE parent_product_id IS NOT NULL")}
     old_lines = {}
     closed = False
-    if not exchange:
-        day_check=_get_order(db,p)["day"] if p.get("id") else business_day(db)
+    if number_table is not None:
+        day_check=o["day"] if o else business_day(db)
         conflict=db.execute("""SELECT TOP(1) number FROM inv_orders
                   WHERE day=? AND status IN ('Reservado','Por revisar')
                   AND (table_number=? OR (table_number IS NULL AND
@@ -690,7 +954,6 @@ def _save_order(db,user,p,*,exchange=False):
         if conflict:
             raise ValueError(f"La mesa {number_table} está OCUPADA por {public('C',conflict['number'])} en la jornada actual.")
     if p.get("id"):
-        o = _get_order(db,p)
         if o["status"] not in ("Reservado","Por revisar"):
             raise ValueError("Este pedido ya se cerró.")
         if _pending_cancel(db,o["id"]):
@@ -703,9 +966,14 @@ def _save_order(db,user,p,*,exchange=False):
             raise ValueError("Actualiza la comanda antes de editarla.")
         if details and not all("detail_no" in line for line in rows):
             raise ValueError("Actualiza la aplicación antes de editar los detalles.")
-        take_away=_bool(p.get("take_away",o["take_away"]))
+        for line in rows:
+            if _id(line["product_id"]) in cut_parents:
+                prior=details.get(line.get("detail_no"))
+                if not prior or _id(line["product_id"])!=prior["product_id"] or line["qty"]>prior["qty"]:
+                    raise ValueError("Selecciona el corte de pollo en la carta antes de guardar el detalle.")
+        take_away=0 if delivery else _bool(p.get("take_away",o["take_away"]))
         active=[d for d in details.values() if d["status"]!="Cancelado"]
-        if take_away!=o["take_away"] and active and all(d["status"]=="Entregado" for d in active):
+        if (take_away!=o["take_away"] or bool(driver)!=bool(previous.get("delivery_driver"))) and active and all(d["status"]=="Entregado" for d in active):
             raise ValueError("El pedido ya fue entregado. La modalidad de consumo está bloqueada.")
         removed=_validate_details(rows,details)
         was_sent=any(detail["sent_at"] for detail in details.values())
@@ -723,16 +991,22 @@ def _save_order(db,user,p,*,exchange=False):
                 db.execute("""UPDATE inv_details SET remove_pending=1,product_id=sent_product,qty=sent_qty
                               WHERE order_id=? AND detail_no=?""",(order,number))
         closed=not requested
-        db.execute("UPDATE inv_orders SET table_name=?,table_number=?,take_away=?,status=?,version=version+1 WHERE id=?",
-                   (table,number_table,take_away,"Cancelado" if closed else "Reservado",order))
+        db.execute("""UPDATE inv_orders SET table_name=?,table_number=?,take_away=?,delivery_driver=?,delivery_address=?,
+                      delivery_cents=?,status=?,version=version+1 WHERE id=?""",
+                   (table,number_table,take_away,driver,address,fee,"Cancelado" if closed else "Reservado",order))
     else:
+        if cut_parents.intersection(requested):
+            raise ValueError("Selecciona el corte de pollo en la carta antes de registrar el detalle.")
         timestamp=now()
         day=business_day(db)
         if p.get("expected_day",day)!=day:
             raise ValueError("Cambió la jornada. Actualiza la comanda antes de registrarla.")
         number=_next_order_number(db,day)
-        order=db.execute("""INSERT INTO inv_orders(table_name,table_number,status,created,operator,user_id,day,number,take_away) OUTPUT INSERTED.id
-                            VALUES(?,?,'Reservado',?,?,?,?,?,?)""",(table,number_table,timestamp,user["name"],user["id"],day,number,_bool(p.get("take_away",False)))).lastrowid
+        order=db.execute("""INSERT INTO inv_orders(table_name,table_number,status,created,operator,user_id,day,number,
+                            take_away,delivery_driver,delivery_address,delivery_cents) OUTPUT INSERTED.id
+                            VALUES(?,?,'Reservado',?,?,?,?,?,?,?,?,?)""",
+                         (table,number_table,timestamp,user["name"],user["id"],day,number,
+                          0 if delivery else _bool(p.get("take_away",False)),driver,address,fee)).lastrowid
     if not p.get("id"):
         details={}
         _validate_details(rows,details)
@@ -810,12 +1084,13 @@ def _pay(db,user,p,*,exchange=False):
         _reserve_lines(db,o["id"],delivered,lines,o["status"])
     parts=db.execute("""SELECT a.lot_id,SUM(a.amount),l.expiry FROM inv_alloc a JOIN inv_lots l ON l.id=a.lot_id
                         WHERE a.order_id=? GROUP BY a.lot_id,l.expiry""",(o["id"],)).fetchall()
-    if not parts or any(expiry and expiry<today() for _,_,expiry in parts):
+    if (not parts and db.execute("SELECT TOP(1) 1 FROM inv_lines WHERE order_id=? AND stock_manually_managed=0",
+                                 (o["id"],)).fetchone()) or any(expiry and expiry<today() for _,_,expiry in parts):
         raise ValueError("La reserva venció. Revisa los insumos y vuelve a guardar el pedido.")
     day=business_day(db)
     if p.get("expected_day",day)!=day:
         raise ValueError("Cambió la jornada de caja. Actualiza antes de cobrar.")
-    amount=db.execute("SELECT SUM(qty*price) FROM inv_lines WHERE order_id=?",(o["id"],)).fetchone()[0]
+    amount=db.execute("SELECT SUM(qty*price) FROM inv_lines WHERE order_id=?",(o["id"],)).fetchone()[0]+dict(o).get("delivery_cents",0)
     if p.get("expected_cents",amount)!=amount:
         raise ValueError("Cambió el importe. Revisa el total antes de cobrar.")
     payments = [] if exchange else _payment_breakdown(p, amount)
@@ -844,12 +1119,21 @@ def _paid_order_lines(db,order_id):
                      JOIN inv_sales s ON s.order_id=l.order_id WHERE l.order_id=? AND l.qty>0""",(order_id,))}
 
 
+def _remaining_delivery_fee(db,order):
+    fee=dict(order).get("delivery_cents",0)
+    if fee:
+        fee-=db.execute("""SELECT COALESCE(SUM(r.delivery_cents),0) FROM inv_returns r
+                           LEFT JOIN refund_reversals v ON v.return_id=r.id
+                           WHERE r.order_id=? AND v.return_id IS NULL""",(order["id"],)).fetchone()[0]
+    return fee
+
+
 def _approve_paid_cancel(db,user,order,request,restock,day):
     oid=order["id"]
     lines=_paid_order_lines(db,oid)
     if order["status"] not in ("Cobrado","Devuelto") or not lines:
         raise ValueError("La comanda no tiene un cobro registrado que se pueda anular.")
-    cents=sum(line["price"]*(line["qty"]-line["refunded"]) for line in lines.values())
+    cents=sum(line["price"]*(line["qty"]-line["refunded"]) for line in lines.values())+_remaining_delivery_fee(db,order)
     at=now()
     db.execute("INSERT sale_voids(order_id,cash_day,at,actor,reason,cents,cancel_request_id) VALUES(?,?,?,?,?,?,?)",
                (oid,day,at,user["name"],request["reason"],cents,request["id"]))
@@ -907,11 +1191,35 @@ def _detail_refundable(details,returned,refunded):
 
 def _sold_lots(db,order_id,product_id):
     grouped=defaultdict(list)
-    for r in db.execute("""SELECT a.*,l.item_id,l.expiry FROM inv_alloc a JOIN inv_lots l ON l.id=a.lot_id
+    for r in db.execute("""SELECT a.*,l.item_id,l.expiry,l.chicken_cut,p.chicken_cut AS portion_cut
+                           FROM inv_alloc a JOIN inv_lots l ON l.id=a.lot_id JOIN inv_products p ON p.id=a.product_id
                            WHERE a.order_id=? AND a.product_id=?
                            ORDER BY CASE WHEN l.expiry IS NULL THEN 1 ELSE 0 END,l.expiry,l.id""",(order_id,product_id)):
         grouped[r["item_id"]].append(r)
     return grouped
+
+
+def _return_lot_groups(parts):
+    if (parts and "portion_cut" in parts[0].keys() and parts[0]["portion_cut"]=="mixto"
+            and any(lot["chicken_cut"] for lot in parts)):
+        return [[lot for lot in parts if lot["chicken_cut"]==cut] for cut in ("pecho","pierna")]
+    return [parts]
+
+
+def _return_stock_plan(parts, sold_qty, units, restock_units):
+    per_unit=sum(lot["amount"] for lot in parts)//sold_qty
+    if per_unit==4000 and all("chicken_cut" in lot.keys() for lot in parts) and any(lot["chicken_cut"] for lot in parts):
+        unclassified=[lot for lot in parts if not lot["chicken_cut"]]
+        whole=min(units,sum(lot["amount"]-lot["processed"] for lot in unclassified)//4000)
+        restore=min(whole,restock_units)
+        return [(unclassified,whole*4000,restore*4000)]+[
+            ([lot for lot in parts if lot["chicken_cut"]==cut],(units-whole)*2000,(restock_units-restore)*2000)
+            for cut in ("pecho","pierna")]
+    plan=[]
+    for group in _return_lot_groups(parts):
+        per_unit=sum(lot["amount"] for lot in group)//sold_qty
+        plan.append((group,per_unit*units,per_unit*restock_units))
+    return plan
 
 
 def _restore_paid_cancel_stock(db,user,order,lines,selected):
@@ -933,11 +1241,13 @@ def _restore_paid_cancel_stock(db,user,order,lines,selected):
     restored=defaultdict(int)
     for pid,qty in units.items():
         line=lines[pid]
+        if dict(line).get("stock_manually_managed"):
+            continue
         lots=_sold_lots(db,oid,pid)
         if not lots:
             raise ValueError("El detalle no tiene lotes registrados para reponer.")
-        for parts in lots.values():
-            needed=sum(r["amount"] for r in parts)//line["qty"]*qty
+        for parts,needed,_ in (target for item_lots in lots.values()
+                               for target in _return_stock_plan(item_lots,line["qty"],qty,qty)):
             for r in parts:
                 take=min(needed,r["amount"]-r["processed"])
                 if take:
@@ -989,7 +1299,7 @@ def _refund(db,user,p,*,resolving=0):
             units=_scaled(d.get("qty"),1,"Unidades a devolver",high=10000)
             if number in picked or units>available.get(number,0) or type(d.get("restock")) is not bool:
                 raise ValueError("Revisa las unidades y la reposición de cada detalle.")
-            picked[number]=(units,d["restock"])
+            picked[number]=(units,d["restock"] and not dict(line).get("stock_manually_managed"))
         if sum(units for units,_ in picked.values())!=n:
             raise ValueError("La cantidad no coincide con los detalles seleccionados.")
         restock_units=sum(units for units,restore in picked.values() if restore)
@@ -1008,10 +1318,11 @@ def _refund(db,user,p,*,resolving=0):
         db.executemany("INSERT INTO inv_return_details(return_id,order_id,detail_no,qty,restock) VALUES(?,?,?,?,?)",
                        ((return_id,o["id"],number,units,restore) for number,(units,restore) in picked.items()))
     return_code=public("DV",return_id)
-    for item,parts in grouped.items():
-        per_unit=sum(r["amount"] for r in parts)//line["qty"]
-        needed=per_unit*n
-        restore=per_unit*(restock_units if restock_units is not None else n if item in restock else 0)
+    targets=(target for item,lots in grouped.items() for target in _return_stock_plan(
+        lots,line["qty"],n,restock_units if restock_units is not None else n if item in restock else 0))
+    for parts,needed,restore in targets:
+        if not needed:
+            continue
         for r in parts:
             take=min(needed,r["amount"]-r["processed"])
             if not take:
@@ -1030,6 +1341,8 @@ def _refund(db,user,p,*,resolving=0):
             needed-=take
             if not needed:
                 break
+        if needed:
+            raise ValueError("No se pudo calcular la reposición del detalle.")
     db.execute("UPDATE inv_lines SET refunded=refunded+? WHERE order_id=? AND product_id=?",(n,o["id"],pid))
     remains=db.execute("SELECT 1 FROM inv_lines WHERE order_id=? AND qty>refunded",(o["id"],)).fetchone()
     db.execute("UPDATE inv_orders SET status=?,version=version+1 WHERE id=?",("Cobrado" if remains else "Devuelto",o["id"]))
@@ -1068,6 +1381,8 @@ def _refund_order(db,user,p):
     for pid,details in grouped.items():
         result=_refund(db,user,{"id":order["id"],"product_id":pid,"qty":quantities[pid],"reason":reason,"details":details})
         codes.append(result["return_code"])
+    if p.get("whole") is True and (fee:=_remaining_delivery_fee(db,order)):
+        db.execute("UPDATE inv_returns SET delivery_cents=? WHERE id=?",(fee,result["return_id"]))
     return {"id":order["id"],"return_codes":codes}
 
 
@@ -1107,12 +1422,13 @@ def _exchange(db,user,p):
 
 
 def _preparation_details(db,order):
-    return [dict(r) for r in db.execute("""SELECT d.*,p.prep_area FROM inv_details d JOIN inv_products p
+    return [dict(r) for r in db.execute("""SELECT d.*,p.prep_area,p.direct_delivery FROM inv_details d JOIN inv_products p
                    ON p.id=d.product_id WHERE d.order_id=? AND ISNULL(d.status,'')<>'Cancelado'""",(order,))]
 
 
 def _pending_dispatch(details):
     return [d for d in details if d.get("status")!="Entregado" and not d["remove_pending"]
+            and (not d["direct_delivery"] or d["sent_at"])
             and (d["product_id"],d["qty"])!=(d["sent_product"],d["sent_qty"])]
 
 
@@ -1120,11 +1436,19 @@ def _dispatch_details(db,user,order,details):
     if not details:
         return
     at=now()
+    sent=0
     for d in details:
+        if d["direct_delivery"]:
+            db.execute("""UPDATE inv_details SET sent_product=NULL,sent_qty=NULL,area=NULL,status=NULL,
+                       sent_at=NULL,started_at=NULL,ready_at=NULL,revision=revision+1 WHERE order_id=? AND detail_no=?""",
+                       (order,d["detail_no"]))
+            continue
         db.execute("""UPDATE inv_details SET sent_product=product_id,sent_qty=qty,area=?,status='En cola',
                    sent_at=?,started_at=NULL,ready_at=NULL,revision=revision+1 WHERE order_id=? AND detail_no=?""",
                    (_prep_area(d["prep_area"]),at,order,d["detail_no"]))
-    _event(db,user,order,"Enviado a preparación",f"{len(details)} productos")
+        sent+=1
+    if sent:
+        _event(db,user,order,"Enviado a preparación",f"{sent} productos")
 
 
 def _record_retired_details(db,user,order,details):
@@ -1155,7 +1479,28 @@ def _send_to_areas(db,user,p):
     db.execute("UPDATE inv_orders SET status=?,version=version+1 WHERE id=?",
                ("Reservado" if active else "Cancelado",o["id"]))
     _record_retired_details(db,user,o["id"],removed)
-    return {"id":o["id"],"enviados":len(lines),"retirados":len(removed),"cerrada":not active}
+    return {"id":o["id"],"enviados":sum(not d["direct_delivery"] for d in lines),"retirados":len(removed),"cerrada":not active}
+
+
+def _deliver_direct(db,user,p):
+    _role(user,"admin","atencion")
+    order=_get_order(db,p)
+    _id(p.get("version"))
+    _check_version(order,p)
+    if order["status"]!="Reservado" or _pending_cancel(db,order["id"]):
+        raise ValueError("La comanda no permite marcar entregas.")
+    number=_id(p.get("detail_no"))
+    detail=next((d for d in _preparation_details(db,order["id"]) if d["detail_no"]==number),None)
+    if not detail or not detail["direct_delivery"] or detail["status"]=="Entregado" or detail["remove_pending"]:
+        raise ValueError("Este detalle no está pendiente de entrega por Atención.")
+    if _pending_dispatch([detail]):
+        raise ValueError("Confirma los cambios de la comanda antes de entregar este detalle.")
+    db.execute("""UPDATE inv_details SET status='Entregado',sent_product=product_id,sent_qty=qty,
+                  area=NULL,sent_at=NULL,started_at=NULL,ready_at=NULL,delivered_at=?,delivered_by=?,revision=revision+1
+                  WHERE order_id=? AND detail_no=?""",(now(),user["name"],order["id"],number))
+    db.execute("UPDATE inv_orders SET version=version+1 WHERE id=?",(order["id"],))
+    _event(db,user,order["id"],"Entregado",f"Atención · detalle {number}")
+    return {"id":order["id"],"estado":"Entregado"}
 
 
 def _advance_preparation(db,user,p):
@@ -1163,7 +1508,9 @@ def _advance_preparation(db,user,p):
     o=_get_order(db,p)
     pid=_id(p.get("product_id"))
     number=_id(p.get("detail_no"))
-    task=db.execute("SELECT * FROM inv_details WHERE order_id=? AND detail_no=? AND sent_product=?",(o["id"],number,pid)).fetchone()
+    task=db.execute("""SELECT d.* FROM inv_details d JOIN inv_products p ON p.id=d.sent_product
+                       WHERE d.order_id=? AND d.detail_no=? AND d.sent_product=? AND d.sent_at IS NOT NULL
+                       AND p.direct_delivery=0""",(o["id"],number,pid)).fetchone()
     if not task:
         raise ValueError("El producto no fue enviado a preparación.")
     if not _may_work(user,task["area"]):
@@ -1224,13 +1571,24 @@ def _consume_cancelled_deliveries(db,user,order,request_id,details,restock):
         if detail["detail_no"] not in restock:
             units[detail["sent_product"]]+=detail["sent_qty"]
     consumed=defaultdict(int)
-    for pid,n in units.items():
-        recipe=db.execute("SELECT item_id,amount FROM inv_line_recipes WHERE order_id=? AND product_id=?",
+    variants={r[0] for r in db.execute("SELECT id FROM inv_products WHERE parent_product_id IS NOT NULL")}
+    for pid,n in sorted(units.items(),key=lambda entry:entry[0] not in variants):
+        recipe=db.execute("SELECT item_id,amount,piece_milli FROM inv_line_recipes WHERE order_id=? AND product_id=?",
                           (order["id"],pid)).fetchall()
         if not recipe:
+            if db.execute("SELECT 1 FROM inv_lines WHERE order_id=? AND product_id=? AND stock_manually_managed=1",
+                          (order["id"],pid)).fetchone():
+                continue
             raise ValueError("Falta la receta de un detalle entregado.")
-        for item,amount in recipe:
-            for lot,take,_ in withdraw(db,user,item,amount*n,"Entrega en comanda anulada",_order_ref(order)):
+        for item,amount,piece in recipe:
+            reason="Entrega en comanda anulada"
+            if piece or pid in variants or amount==4000:
+                plan=_order_cut_plan(db,pid,item,amount*n,amount,piece_milli=piece)
+                for lot,take,_ in plan:
+                    _move(db,user,lot,-take,reason,_order_ref(order))
+            else:
+                plan=withdraw(db,user,item,amount*n,reason,_order_ref(order))
+            for lot,take,_ in plan:
                 consumed[lot]+=take
     db.executemany("INSERT INTO cancel_consumption(request_id,lot_id,amount) VALUES(?,?,?)",
                    ((request_id,lot,amount) for lot,amount in consumed.items()))
@@ -1283,12 +1641,13 @@ def _preparation(db,user):
     if user["role"] not in ("admin","area"):
         return []
     query="""SELECT d.order_id,d.detail_no,d.revision,d.sent_product AS product_id,d.area,d.status,d.sent_at,d.started_at,d.ready_at,
-            d.delivered_at,d.delivered_by,o.number,o.day,o.table_number,o.take_away,l.name,d.sent_qty AS qty,
+            d.delivered_at,d.delivered_by,o.number,o.day,o.table_number,o.take_away,o.delivery_driver,l.name,d.sent_qty AS qty,
             CASE WHEN EXISTS (SELECT 1 FROM inv_cancel_requests cr WHERE cr.order_id=o.id AND cr.status='Pendiente')
                  THEN 1 ELSE 0 END AS cancel_pending
             FROM inv_details d JOIN inv_orders o ON o.id=d.order_id
+            JOIN inv_products p ON p.id=d.sent_product AND p.direct_delivery=0
             JOIN inv_lines l ON l.order_id=d.order_id AND l.product_id=d.sent_product
-            WHERE o.status='Reservado' AND d.status<>'Cancelado'"""
+            WHERE o.status='Reservado' AND d.status<>'Cancelado' AND d.sent_at IS NOT NULL"""
     params=[]
     if user["role"]=="area":
         section=responsible_area(_area(user))
@@ -1358,25 +1717,47 @@ def _products(db,balances,all_items):
     items={item["id"]:item for item in all_items}
     shared_items={item["base_id"] for item in all_items if "base_id" in item}
     recipes=defaultdict(list)
-    for p,i,n in db.execute("SELECT product_id,item_id,amount FROM inv_recipes ORDER BY product_id,item_id"):
-        recipes[p].append((i,n))
+    for p,i,n,piece in db.execute("SELECT product_id,item_id,amount,piece_milli FROM inv_recipes ORDER BY product_id,item_id"):
+        recipes[p].append((i,n,piece))
     products=[]
-    for row in db.execute("SELECT * FROM inv_products ORDER BY id"):
+    for row in db.execute("SELECT * FROM inv_products WHERE archived=0 ORDER BY id"):
         prod=dict(row)
         prod["code"]=public("PR",row["id"])
         raw=recipes[prod["id"]]
-        prod["available"]=min((balances[i]//n for i,n in raw),default=0)
         prod["recipe"]=[{
-            "item_id":i, "qty":num(n), "available":items[i]["available"],
+            "item_id":i, "qty":num(n), "piece_milli":piece,
+            "available":num(_recipe_balance(items[i],balances[i],piece)),
             "name":items[i]["name"], "unit":items[i]["unit"], "shared_stock":i in shared_items,
+            "chicken_parts":items[i].get("chicken_parts"),
             "display_unit":items[i].get("display_unit"), "display_unit_milli":items[i].get("display_unit_milli"),
-        } for i,n in raw]
+        } for i,n,piece in raw]
+        prod["available"]=min((int(round(r["available"]*1000))//int(round(r["qty"]*1000)) for r in prod["recipe"]),default=0)
+        for ingredient in prod["recipe"]:
+            factor=recipe_grams_per_milli(ingredient["unit"])
+            if factor and not potato_quantity_step(ingredient["name"],ingredient["unit"]):
+                ingredient["grams_per_unit"]=float(factor*1000)
+            parts=ingredient["chicken_parts"]
+            if parts is None:
+                continue
+            cut=prod["chicken_cut"]
+            if cut:
+                limit=min(int(parts[part]*1000)//required
+                          for part,required in porciones.cut_quantities(cut,int(ingredient["qty"]*1000)))
+            elif ingredient["qty"]==4:
+                limit=int(ingredient["available"]-sum(parts.values()))//4+int(min(parts.values()))//2
+            else:
+                continue
+            prod["available"]=min(prod["available"],limit)
         prod["price"]/=100
         products.append(prod)
     return products
 
 
-def _orders(db,user,balances):
+def _recipe_balance(item,total,piece):
+    return item.get("piece_stock",{}).get(piece,0)*piece if piece else total-item.get("classified_weight",0)
+
+
+def _orders(db,user,balances,all_items=None):
     if user["role"] not in ("admin","caja","atencion"):
         return []
     attending=user["role"]=="atencion"
@@ -1421,7 +1802,7 @@ def _orders(db,user,balances):
                 "difference":e["difference_cents"]/100}
             replacement["exchange_origin"]={"exchange_code":code,"return_code":public("DV",e["return_id"]),
                 "id":original["id"],"code":original["code"],"day":original["day"],"sale_code":original["sale_code"]}
-        credits=db.execute("""SELECT r.id,r.order_id,r.product_id,r.qty,r.reason,r.at,r.cash_day,r.operator,l.name,v.at AS undone_at,v.cash_day AS undone_day,v.actor AS undone_by
+        credits=db.execute("""SELECT r.id,r.order_id,r.product_id,r.qty,r.reason,r.at,r.cash_day,r.operator,r.delivery_cents,l.name,v.at AS undone_at,v.cash_day AS undone_day,v.actor AS undone_by
                               FROM inv_returns r JOIN inv_lines l ON l.order_id=r.order_id AND l.product_id=r.product_id
                               LEFT JOIN refund_reversals v ON v.return_id=r.id ORDER BY r.id""")
         for credit in credits:
@@ -1431,13 +1812,14 @@ def _orders(db,user,balances):
             rows[detail.pop("order_id")]["returns"].append(detail)
     for order in rows.values():
         order["details"]=[]
-    for row in db.execute("""SELECT d.*,COALESCE(d.closed_name,l.name,p.name) AS name,COALESCE(d.closed_price,l.price,p.price) AS price FROM inv_details d
+    for row in db.execute("""SELECT d.*,p.direct_delivery,ISNULL(l.stock_manually_managed,0) AS stock_manually_managed,
+          COALESCE(d.closed_name,l.name,p.name) AS name,COALESCE(d.closed_price,l.price,p.price) AS price FROM inv_details d
           JOIN inv_products p ON p.id=d.product_id LEFT JOIN inv_lines l ON l.order_id=d.order_id
           AND l.product_id=d.product_id ORDER BY d.order_id,d.detail_no"""):
         if row["order_id"] in rows:
             d=dict(row)
             d["price"]/=100
-            d["pending"]=d["status"]!="Cancelado" and (d["remove_pending"] or (d["product_id"],d["qty"])!=(d["sent_product"],d["sent_qty"]))
+            d["pending"]=d["status"] not in ("Cancelado","Entregado") and (bool(d["remove_pending"]) or bool(_pending_dispatch([d])))
             rows[d["order_id"]]["details"].append(d)
     pending={r["order_id"]:dict(r) for r in db.execute("SELECT order_id,id,revision,reason,requested_at FROM inv_cancel_requests WHERE status='Pendiente'")}
     for o in rows.values():
@@ -1445,22 +1827,24 @@ def _orders(db,user,balances):
         o["table_number"]=o.get("table_number")
         o["floor"]=(1 if o["table_number"]<=10 else 2) if o["table_number"] else None
     line_sql="SELECT l.* FROM inv_lines l JOIN inv_orders o ON l.order_id=o.id"
-    part_sql="""SELECT a.order_id,a.product_id,l.item_id,i.name,i.unit,SUM(a.amount) AS n FROM inv_alloc a
+    part_sql="""SELECT a.order_id,a.product_id,l.item_id,i.name,i.unit,l.chicken_cut,l.piece_milli,SUM(a.amount) AS n FROM inv_alloc a
                 JOIN inv_lots l ON l.id=a.lot_id JOIN inv_items i ON i.id=l.item_id JOIN inv_orders o ON o.id=a.order_id"""
     if attending:
         part_sql+=" WHERE o.status IN ('Reservado','Por revisar')"
     ingredients=defaultdict(list)
-    for row in db.execute(part_sql+" GROUP BY a.order_id,a.product_id,l.item_id,i.name,i.unit"):
+    for row in db.execute(part_sql+" GROUP BY a.order_id,a.product_id,l.item_id,i.name,i.unit,l.chicken_cut,l.piece_milli"):
         ingredients[(row["order_id"],row["product_id"])].append(
-            {"item_id":row["item_id"],"name":row["name"],"unit":row["unit"],"qty":num(row["n"])})
+            {"item_id":row["item_id"],"name":row["name"],"unit":row["unit"],"qty":num(row["n"]),"chicken_cut":row["chicken_cut"],"piece_milli":row["piece_milli"]})
     capacity={}
     saved_recipes=defaultdict(list)
-    for oid,pid,item_id,unit_amount in db.execute("""SELECT r.order_id,r.product_id,r.item_id,r.amount
+    items={item["id"]:item for item in (all_items or [])}
+    for oid,pid,item_id,unit_amount,piece in db.execute("""SELECT r.order_id,r.product_id,r.item_id,r.amount,r.piece_milli
             FROM inv_line_recipes r JOIN inv_orders o ON o.id=r.order_id WHERE o.status IN ('Reservado','Por revisar')"""):
         key=(oid,pid)
-        units=balances[item_id]//unit_amount
+        amount=_recipe_balance(items.get(item_id,{}),balances[item_id],piece)
+        units=amount//unit_amount
         capacity[key]=min(units,capacity.get(key,units))
-        saved_recipes[key].append({"item_id":item_id,"qty":num(unit_amount),"available":num(balances[item_id])})
+        saved_recipes[key].append({"item_id":item_id,"qty":num(unit_amount),"available":num(amount),"piece_milli":piece})
     detail_groups=defaultdict(list)
     for order in rows.values():
         for d in order["details"]:
@@ -1487,13 +1871,23 @@ def _orders(db,user,balances):
             line["recipe"]=saved_recipes[key]
         order["lines"].append(line)
     for r in rows.values():
+        fee=r.get("delivery_cents",0)
+        remaining_fee=fee
+        if r["paid_at"]:
+            if attending:
+                remaining_fee=_remaining_delivery_fee(db,r)
+            else:
+                remaining_fee-=sum(credit["delivery_cents"] for credit in r["returns"] if not credit["undone_at"])
+            r["gross"]+=fee
+            r["total"]+=remaining_fee
+        r["delivery_remaining_cents"]=remaining_fee
         r["gross"]/=100
         r["total"]/=100
         if r["status"]=="Anulada":
             r["total"]=0
         if r["status"] in ("Reservado","Por revisar"):
-            r["total"]=sum(round(d["price"]*100)*d["qty"] for d in r["details"]
-                           if d["status"]!="Cancelado" and not d["remove_pending"])/100
+            r["total"]=(fee+sum(round(d["price"]*100)*d["qty"] for d in r["details"]
+                           if d["status"]!="Cancelado" and not d["remove_pending"]))/100
     return list(rows.values())
 
 
@@ -1518,12 +1912,25 @@ def state(db,user,day):
             for key in ("source_qty","target_qty"):
                 rule[key]=num(rule[key])
             rules.append(rule)
+    products=_products(db,balances,all_items) if can_order else []
+    variants=defaultdict(list)
+    for p in products:
+        if p["parent_product_id"]:
+            p["cut_label"]=porciones.CUT_LABELS[p["chicken_cut"]]
+            variants[p["parent_product_id"]].append(p)
+    products=[p for p in products if not p["parent_product_id"]]
+    for p in products:
+        if p["id"] in variants:
+            p["variants"]=variants[p["id"]]
+            chicken=next(row for row in p["recipe"] if row["chicken_parts"] is not None)
+            classified=int(sum(chicken["chicken_parts"].values()))
+            p["available"]=min(p["available"],classified//int(chicken["qty"]))
     result={"items":items,"lots":[r for r in batches(db) if r["item_id"] in allowed],
             "areas":INVENTORY_AREAS if wide else assigned_areas,
             "preparation_areas":PREPARATION_AREAS,
             "inventory_access_areas":assigned_areas,
-            "products":_products(db,balances,all_items) if can_order else [],
-            "orders":_orders(db,user,balances),"preparation":_preparation(db,user),"rules":rules,"can_prepare":can_prepare,
+            "products":products,
+            "orders":_orders(db,user,balances,all_items),"preparation":_preparation(db,user),"rules":rules,"can_prepare":can_prepare,
             "movements":_history(db,user,{},recent=True)}
     if user["role"]=="admin":
         result["staff_areas"]=STAFF_AREAS
@@ -1532,7 +1939,7 @@ def state(db,user,day):
     if user["role"]=="area":
         result["area_menu"] = [
             dict(row) for row in db.execute(
-                "SELECT name,category FROM inv_products WHERE prep_area=? ORDER BY category,name",
+                "SELECT name,category FROM inv_products WHERE prep_area=? AND parent_product_id IS NULL AND archived=0 ORDER BY category,name",
                 assigned_areas,
             )
         ] if assigned_areas else []
@@ -1699,11 +2106,13 @@ def act(db,user,action,payload):
     routes={"inv.portions":porciones.setup,"pedidos.void_sale":_void_sale,"pedidos.undo_request":_undo_request,"inv.menu_category":_menu_category,"pedidos.request_refund":_request_refund,"pedidos.resolve_refund":_resolve_refund,
             "inv.item":_save_item,"inv.item_area":_change_item_area,"inv.item_category":_change_item_area,
             "inv.item_unit":_configure_item_unit,
-            "inv.product":_save_product,"inv.rule":_rule,"inv.transform":_transform,
+            "inv.product":_save_product,"inv.rule":_rule,"inv.transform":_transform,"inv.split_chicken_lot":_split_chicken_lot,
+            "inv.classify_piece_weight":_classify_piece_weight,"inv.receive_chicken_cuts":_receive_chicken_cuts,
+            "inv.archive_product":_archive_product,
             "pedidos.save":_save_order,"pedidos.cancel":_cancel,"pedidos.pay":_pay,"pedidos.refund":_refund,
             "pedidos.refund_order":_refund_order,
             "pedidos.exchange":_exchange,
-            "pedidos.send":_send_to_areas,"pedidos.prep":_advance_preparation,
+            "pedidos.send":_send_to_areas,"pedidos.prep":_advance_preparation,"pedidos.deliver_direct":_deliver_direct,
             "pedidos.request_cancel":_ask_cancel,"pedidos.decide_cancel":_decide_cancel}
     if action=="inv.history":
         return {"movements":_history(db,user,payload)}
@@ -1711,9 +2120,12 @@ def act(db,user,action,payload):
         _role(user,"admin","area","recepcion","atencion")
         item=_item(db,payload.get("item_id"))
         _in_area(user,item["area"])
+        manual_bar=item["area"]=="Barra" and _manual_bar_item(db,item["id"])
+        if manual_bar:
+            _role(user,"admin","area")
         detail=_text(payload.get("reason"),"motivo",300)
         amount=item_quantity(item["name"],payload.get("qty"),unit=item["unit"],item=item)
-        withdraw(db,user,item["id"],amount,"Consumo · "+detail,item["area"])
+        withdraw(db,user,item["id"],amount,("Salida de trago · " if manual_bar else "Consumo · ")+detail,item["area"])
         return {}
     if action not in routes:
         raise ValueError("Operación de inventario desconocida.")

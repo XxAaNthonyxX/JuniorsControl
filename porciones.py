@@ -1,6 +1,43 @@
 """Equivalencias de medios y enteros respaldadas por el mismo stock de cuartos."""
 
 
+CUT_LABELS = {"pecho": "Pecho", "pierna": "Pierna", "mixto": "Mixto"}
+
+
+def cut_quantities(cut, amount):
+    if cut == "mixto":
+        return (("pecho", amount // 2), ("pierna", amount // 2))
+    return ((cut, amount),)
+
+
+def sync_cuts(db, product_id):
+    product=db.execute("""SELECT p.*,r.amount FROM inv_products p
+                          JOIN inv_recipes r ON r.product_id=p.id JOIN inv_portion_groups g ON g.base_id=r.item_id
+                          WHERE p.id=? AND p.parent_product_id IS NULL AND p.prep_area=N'Brasas'
+                            AND r.amount IN (1000,2000)""",(product_id,)).fetchone()
+    if not product:
+        if db.execute("SELECT 1 FROM inv_products WHERE parent_product_id=?",(product_id,)).fetchone():
+            raise ValueError("Conserva la receta de cuartos de este producto con cortes configurados.")
+        return
+    existing=dict(db.execute("SELECT chicken_cut,id FROM inv_products WHERE parent_product_id=?",(product_id,)))
+    cuts=("pecho","pierna","mixto") if product["amount"]==2000 else ("pecho","pierna")
+    if set(existing).difference(cuts):
+        raise ValueError("Conserva la cantidad de cuartos de esta presentación configurada.")
+    for cut in cuts:
+        name=f"{product['name']} · {CUT_LABELS[cut]}"
+        if cut in existing:
+            variant=existing[cut]
+            db.execute("UPDATE inv_products SET name=?,category=?,price=? WHERE id=?",
+                       (name,product["category"],product["price"],variant))
+            db.execute("DELETE FROM inv_recipes WHERE product_id=?", (variant,))
+        else:
+            variant=db.execute("""INSERT inv_products(name,category,price,prep_area,parent_product_id,chicken_cut)
+                              OUTPUT INSERTED.id VALUES(?,?,?,?,?,?)""",
+                              (name,product["category"],product["price"],product["prep_area"],product_id,cut)).lastrowid
+        db.execute("INSERT inv_recipes(product_id,item_id,amount,piece_milli) SELECT ?,item_id,amount,piece_milli FROM inv_recipes WHERE product_id=?",
+                   (variant,product_id))
+
+
 def resolve(db, item_id, amount):
     equivalent=db.execute("SELECT base_id,factor FROM inv_stock_equivalents WHERE item_id=?",(item_id,)).fetchone()
     if equivalent:
@@ -69,4 +106,5 @@ def setup(db,user,p):
         db.execute("DELETE FROM inv_recipes WHERE product_id=? AND item_id IN (?,?)",(product,base["id"],potato["id"]))
         db.execute("INSERT inv_recipes(product_id,item_id,amount) VALUES(?,?,?)",(product,base["id"],portions*1000))
         db.execute("INSERT inv_recipes(product_id,item_id,amount) VALUES(?,?,?)",(product,potato["id"],potatoes))
+        sync_cuts(db,product)
     return {"base_id":base["id"],"whole_id":whole}

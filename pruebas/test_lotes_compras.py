@@ -11,6 +11,112 @@ PURCHASE={"id":2,"status":"Enviada","purchase_day":DAY,"version":2,"supplier":"P
 
 
 class TestLotesCompras(TestCase):
+    def test_administracion_registra_catalogo_con_o_sin_precio_inicial(self):
+        db=Mock()
+        db.execute.return_value=Cursor()
+        contact=dict(catalog_id=3,areas="[]")
+        items=[dict(id=5,area="Parrillas"),dict(id=8,area="Barra")]
+        request=dict(supplier="Proveedor",items=[dict(item_id=5,unit_cents=2800),dict(item_id=8)])
+        with (patch.object(gestion,"_one",return_value=contact),patch.object(gestion,"_item",side_effect=items)):
+            self.assertEqual(gestion._register_supplier_items(db,ADMIN,request),3)
+        registered=list(db.executemany.call_args.args[1])
+        self.assertEqual([row[:3] for row in registered],[(3,5,2800),(3,8,None)])
+        self.assertEqual(db.execute.call_args.args[1],('["Parrillas", "Barra"]',3))
+
+    def test_faltantes_reparten_la_misma_proporcion_y_no_compran_fracciones(self):
+        lines=[dict(needed_m=10000,step_m=1000,unit_cents=100),dict(needed_m=20000,step_m=1000,unit_cents=100)]
+        self.assertEqual(gestion._fair_shortage_quantities(lines,1500),[5000,10000])
+        self.assertEqual(gestion._fair_shortage_quantities(lines,100),[0,1000])
+        self.assertEqual(gestion._fair_shortage_quantities(lines,0),[0,0])
+        lines=[dict(needed_m=1250,step_m=500,unit_cents=180),dict(needed_m=3000,step_m=1000,unit_cents=1200)]
+        self.assertEqual(gestion._fair_shortage_quantities(lines,400),[1000,0])
+
+    def test_confirmar_faltantes_envia_la_hoja_preparada_y_valida_la_previa(self):
+        db=Mock()
+        plan=dict(day=DAY,draft_id=2,signature="previa",total_cents=1400,lines=[
+            dict(item_id=5,qty_m=500,unit_cents=2800,piece_milli=250,supplier="Proveedor"),
+            dict(item_id=6,qty_m=0,unit_cents=0,piece_milli=None,supplier=""),
+        ])
+        purchase=dict(id=2,supplier="Proveedor")
+        saved=[dict(id=7,item_id=5,qty_m=500,unit_cents=2800,piece_milli=250)]
+        db.execute.side_effect=[Cursor(),Cursor(),Cursor(rows=saved),Cursor()]
+        with (patch.object(gestion,"_shortage_plan",return_value=plan),patch.object(gestion,"_one",return_value=purchase),
+              patch.object(gestion.inv,"today",return_value=DAY),
+              patch.object(gestion,"_put_lines") as put,patch.object(gestion,"_dispatch_purchase") as send):
+            with self.assertRaisesRegex(ValueError,"Vuelve a abrir"):
+                gestion._send_shortage_purchase(db,ADMIN,dict(id=5,signature="anterior"))
+            self.assertEqual(gestion._send_shortage_purchase(db,ADMIN,dict(id=5,signature="previa")),
+                             dict(day=DAY,sent=1,total_cents=1400))
+        put.assert_called_once_with(db,2,[(5,500,2800)],{5:250})
+        send.assert_called_once_with(db,ADMIN,purchase,planned_lines=saved)
+
+    def test_respuesta_si_sin_proveedor_no_inventa_un_vinculo(self):
+        db=Mock()
+        waste=dict(id=9,status="Aprobada",supplier_recognized=None,lot_id=4,cost_cents=600)
+        with (patch.object(gestion,"_one",return_value=waste),
+              patch.object(gestion,"_waste_supplier",return_value=None)):
+            gestion._answer_waste_supplier(db,ADMIN,dict(id=9,previous=None,approve=True))
+        self.assertEqual(db.execute.call_args.args[1][:4],(None,True,600,None))
+
+    def test_cambiar_a_no_cancela_la_recepcion_pendiente(self):
+        db=Mock()
+        db.execute.side_effect=[Cursor(),Cursor(rows=[(2,)]),Cursor(),Cursor()]
+        waste=dict(id=9,status="Aprobada",supplier_recognized=True,lot_id=4,cost_cents=600)
+        with (patch.object(gestion,"_one",return_value=waste),
+              patch.object(gestion,"_waste_supplier",return_value="Proveedor"),
+              patch.object(gestion,"_sync_purchase_receipt_state") as sync,
+              patch.object(gestion.inv,"business_day",return_value=DAY)):
+            gestion._answer_waste_supplier(db,ADMIN,dict(id=9,previous=True,approve=False))
+        sync.assert_called_once_with(db,2)
+        self.assertIn("approved_m=0,received_m=0",db.execute.call_args_list[2].args[0])
+        self.assertEqual(db.execute.call_args.args[1][:4],("Proveedor",False,600,DAY))
+
+    def test_respuesta_de_merma_se_puede_corregir_de_no_a_si(self):
+        db=Mock()
+        waste=dict(id=9,status="Aprobada",supplier_recognized=None,supplier_name="Proveedor",lot_id=4,cost_cents=600)
+        with (patch.object(gestion,"_one",side_effect=[waste,dict(waste,supplier_recognized=False)]),
+              patch.object(gestion,"_waste_supplier",return_value="Proveedor"),
+              patch.object(gestion,"_waste_replacement_exists",return_value=False),
+              patch.object(gestion.inv,"business_day",return_value=DAY)):
+            gestion._answer_waste_supplier(db,ADMIN,dict(id=9,previous=None,approve=False))
+            self.assertEqual(db.execute.call_args.args[1][:4],("Proveedor",False,600,DAY))
+            gestion._answer_waste_supplier(db,ADMIN,dict(id=9,previous=False,approve=True))
+            self.assertEqual(db.execute.call_args.args[1][:4],("Proveedor",True,600,None))
+
+    def test_reposicion_de_dos_unidades_se_agrega_a_68_sin_cargo(self):
+        db=Mock()
+        lines=[dict(id=3,item_id=5,qty_m=68000,unit_cents=100)]
+        claims=[dict(id=9,item_id=5,supplier="proveedor",remaining_m=2000),
+                dict(waste_id=7,item_id=5,supplier="Proveedor",remaining_m=1000),
+                dict(id=10,item_id=5,supplier="Otro proveedor",remaining_m=2000)]
+        with (patch.object(gestion,"_quoted_purchase",return_value=lines),
+              patch.object(gestion,"_check_purchase_funds") as funds,
+              patch.object(gestion,"_pending_replacements",return_value=claims),
+              patch.object(gestion,"_sync_purchase_expense"),
+              patch.object(gestion.inv,"business_day",return_value=DAY)):
+            gestion._dispatch_purchase(db,ADMIN,PURCHASE)
+        funds.assert_called_once_with(db,lines)
+        delivered=list(db.executemany.call_args.args[1])
+        self.assertEqual(delivered[0][3:5],(68000,100))
+        additions=[call for call in db.execute.call_args_list if "replacement_for" in call.args[0]]
+        self.assertEqual(len(additions),2)
+        self.assertEqual(additions[0].args[1][:3],(5,"Proveedor",2000))
+        self.assertEqual(additions[0].args[1][-3:],(9,PURCHASE["id"],None))
+        self.assertEqual(additions[1].args[1][-3:],(None,PURCHASE["id"],7))
+
+    def test_reembolso_solo_se_registra_una_vez_al_confirmarlo(self):
+        db=Mock()
+        issue=dict(id=9,receipt_id=7,decision=1,supplier_outcome="refund",refund_cents=None)
+        receipt=dict(qty_m=10000,received_m=10000,approved_m=8000,unit_cents=400)
+        with (patch.object(gestion,"_one",side_effect=[issue,receipt]),
+              patch.object(gestion.inv,"business_day",return_value=DAY)):
+            gestion._supplier_resolution(db,CAJA,dict(id=9,outcome="refund_received",cents=800,reference="Abono QA"))
+        self.assertEqual(db.execute.call_args.args[1],(800,DAY,"Caja","Abono QA",9))
+        with patch.object(gestion,"_one",return_value=dict(issue,refund_cents=800)):
+            with self.assertRaisesRegex(ValueError,"cerrada"):
+                gestion._supplier_resolution(db,CAJA,dict(id=9,outcome="refund_received",cents=800))
+        self.assertEqual(db.execute.call_count,1)
+
     def test_midnight_blocks_edit_and_dispatch_of_a_prior_day(self):
         with patch.object(gestion.inv,"today",return_value="2026-11-28"):
             db=Mock()
@@ -40,9 +146,10 @@ class TestLotesCompras(TestCase):
         db=Mock()
         previous=dict(id=3,item_id=5,qty_m=5000,unit_cents=100)
         reviewed=dict(id=7,item_id=5,qty_m=5000,approved_m=3000,decision=None)
-        db.execute.side_effect=[Cursor(rows=[previous]),Cursor(rows=[reviewed]),Cursor(),Cursor(),Cursor()]
+        db.execute.side_effect=[Cursor(rows=[previous]),Cursor(rows=[reviewed]),Cursor(),Cursor(),Cursor(),Cursor()]
         with (
             patch.object(gestion,"_lines",return_value=[(5,8000,100)]),
+            patch.object(gestion,"_supplier_quotes",return_value=None),
             patch.object(gestion,"budget",return_value={"available_cents":1000}),
             patch.object(gestion,"_sync_purchase_expense"),
         ):
@@ -50,6 +157,19 @@ class TestLotesCompras(TestCase):
         receipt=next(c.args[1] for c in db.execute.call_args_list if c.args[0].startswith("INSERT INTO g_receipts"))
         self.assertEqual(receipt[:5],(5,3,"Proveedor",3000,100))
         self.assertFalse(any("DELETE FROM g_receipts" in c.args[0] for c in db.execute.call_args_list))
+
+    def test_supplier_prices_cannot_be_overridden_by_buyers(self):
+        db=Mock()
+        with self.assertRaises(PermissionError):
+            gestion._supplier_price(db,ADMIN,{"item_id":5,"unit_cents":90})
+        db.execute.assert_not_called()
+        with patch.object(gestion,"_supplier_quotes",return_value={5:100}):
+            gestion._check_supplier_quotes(db,"Proveedor",[(5,1000,100)])
+            gestion._check_supplier_quotes(db,"Proveedor",[(5,1000,90)])
+            with self.assertRaises(ValueError):
+                gestion._check_supplier_quotes(db,"Proveedor",[(6,1000,100)])
+            with self.assertRaises(ValueError):
+                gestion._check_supplier_quotes(db,"Proveedor",[(5,1000,90)],{5:100})
 
     def test_denied_rejection_only_reopens_the_unapproved_quantities(self):
         db=Mock()

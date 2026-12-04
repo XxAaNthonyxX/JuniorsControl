@@ -115,7 +115,9 @@ def maintain(stop):
 def snapshot(db, user):
     day = inventario.business_day(db)
     result = dict(user=user, today=day, calendar_today=inventario.today(), **acceso.state(db,user))
-    if user:
+    if user and user["role"] == "proveedor":
+        result.update(gestion.supplier_portal(db,user))
+    elif user:
         result.update(inventario.state(db,user,day))
         result.update(gestion.state(db,user))
     return result

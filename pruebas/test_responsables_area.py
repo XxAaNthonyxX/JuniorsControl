@@ -27,7 +27,7 @@ class TestResponsablesPorArea(TestCase):
 
     def test_comanda_mixta_envia_cada_detalle_a_su_area(self):
         categories = ("Orientales", "Brasas", "Parrillas", "Barra")
-        details = [{"detail_no": number, "prep_area": inv._default_prep_area(category)}
+        details = [{"detail_no": number, "prep_area": inv._default_prep_area(category), "direct_delivery": False}
                    for number, category in enumerate(categories, 1)]
         db = Mock()
         inv._dispatch_details(db, ADMIN, 17, details)

@@ -99,3 +99,7 @@
     font-size: 13pt;
   }
 }
+
+.auth-password { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+.auth-password input { min-width: 0; }
+.prep-filters { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }

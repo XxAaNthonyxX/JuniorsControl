@@ -39,6 +39,17 @@ class TestUnidadesDeInsumo(TestCase):
             with self.assertRaisesRegex(ValueError,"área de insumos del catálogo"):
                 inv.act(db,ADMIN,"inv.item_area",{"id":14,"area":"Bebidas"})
 
+    def test_peso_opcional_se_guarda_y_se_puede_quitar_en_un_insumo_por_unidad(self):
+        item={"id":14,"code":"INS0014","name":"Botella","area":"Barra","unit":"unidad","min_qty":1000,"perishable":False}
+        payload={"id":14,"name":"Botella","area":"Barra","unit":"unidad","min_qty":1,"default_piece_grams":"250"}
+        db=Mock()
+        with patch.object(inv,"_item",return_value=item):
+            for mode,grams in (("weighed",250),("unweighed",None)):
+                inv.act(db,ADMIN,"inv.item",dict(payload,weighing=mode))
+                db.execute.assert_called_with("UPDATE inv_items SET default_piece_grams=? WHERE id=?",(grams,14))
+            with self.assertRaisesRegex(ValueError,"Peso por unidad"):
+                inv.act(db,ADMIN,"inv.item",dict(payload,weighing="weighed",default_piece_grams="0"))
+
     def test_bistec_y_arroz_por_unidades_enteras(self):
         for name, label, size in (("Bistec de res","filetes",280), ("Arroz cocido","porciones",500)):
             item = {"display_unit":label, "display_unit_milli":size}
@@ -85,6 +96,32 @@ class TestUnidadesDeInsumo(TestCase):
         with patch.object(gestion, "_item", return_value=item):
             self.assertEqual(gestion._lines(Mock(), [row]), [(1, 1500, 1200)])
         self.assertEqual(gestion._amount(1500, 1200), 1800)
+
+    def test_carta_acepta_pesos_distintos_para_un_mismo_insumo(self):
+        item={"name":"Bistec de res","unit":"kg","display_unit":"filetes","display_unit_milli":280}
+        for grams in (250,350):
+            self.assertEqual(inv.recipe_ingredient_quantity(item,{"grams":grams}),grams)
+        self.assertEqual(inv.recipe_ingredient_quantity(dict(item,unit="g"),{"grams":250}),250000)
+        with self.assertRaises(ValueError):
+            inv.recipe_ingredient_quantity(dict(item,name="Papa para freír"),{"grams":250})
+
+    def test_carta_usa_el_peso_de_inventario_y_la_cantidad_de_piezas(self):
+        item={"id":5,"name":"Bistec","unit":"kg","default_piece_grams":250}
+        db=Mock()
+        self.assertEqual(inv._recipe_inventory_weight(db,item,{"inventory_piece":"250","count":"2"}),(500,250))
+        db.execute.assert_not_called()
+        db.execute.return_value.fetchone.return_value=None
+        with self.assertRaisesRegex(ValueError,"registrado en Inventario"):
+            inv._recipe_inventory_weight(db,item,{"inventory_piece":"350","count":"1"})
+
+    def test_compra_de_dos_filetes_de_250_gramos_a_28_por_kilo(self):
+        item={"id":1,"name":"Bistec de res","unit":"kg","display_unit":"filetes","display_unit_milli":280}
+        weights={}
+        with patch.object(gestion,"_item",return_value=item):
+            self.assertEqual(gestion._lines(Mock(),[{"item_id":1,"qty":"2","piece_grams":"250","unit_cents":2800}],weights=weights),
+                             [(1,500,2800)])
+        self.assertEqual(weights,{1:250})
+        self.assertEqual(gestion._amount(500,2800),1400)
 
     def test_recepcion_registra_solo_los_gramos_aprobados(self):
         receipt = {"id": 5, "item_id": 1, "approved_m": None, "qty_m": 1500, "line_id": None}

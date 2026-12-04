@@ -10,13 +10,14 @@ import re
 import secrets
 import smtplib
 import ssl
+from string import punctuation
 import threading
 import time
 
 from inventario import ATTENTION_AREA, responsible_area
 
 
-ROLES = {"admin", "atencion", "caja", "area", "recepcion"}
+ROLES = {"admin", "atencion", "caja", "area", "recepcion", "proveedor"}
 ACTIONS = {"bootstrap_code", "bootstrap", "register", "login", "logout", "invite", "smtp_save", "user_update", "user_delete", "reset_request", "reset_password"}
 PUBLIC_FIELDS = "id,name,email,username,role,area"
 SESSION_LIFETIME = 12 * 60 * 60
@@ -66,7 +67,9 @@ def _role_area(payload):
     if not isinstance(area, str) or len(area.strip()) > 80:
         raise ValueError("El área debe tener un máximo de 80 caracteres.")
     area = area.strip()
-    if role == "atencion":
+    if role == "proveedor":
+        area = ""
+    elif role == "atencion":
         area = ATTENTION_AREA
     elif role == "area":
         area = responsible_area(area)
@@ -109,6 +112,8 @@ def _credentials(payload):
     password = payload.get("password")
     if not isinstance(password, str) or not 10 <= len(password) <= 128 or not password.strip():
         raise ValueError("Usa una contraseña de entre 10 y 128 caracteres.")
+    if not re.search(r"[0-9]", password) or not any(char in punctuation for char in password):
+        raise ValueError("La contraseña debe incluir al menos un número y un carácter especial, como !, @ o #.")
     salt = secrets.token_bytes(16)
     return salt, _password_digest(password, salt, ROUNDS), ROUNDS
 

@@ -39,7 +39,7 @@ class TestPermisosMesero(TestCase):
         db.execute.return_value = Cursor(row=(0,))
         with (patch.object(inv, "stock", return_value=[item, grill]),
               patch.object(inv, "batches", return_value=lots),
-              patch.object(inv, "_products", return_value=[{"id": 1, "name": "Pollo a la brasa"}]),
+              patch.object(inv, "_products", return_value=[{"id": 1, "name": "Pollo a la brasa", "parent_product_id": None}]),
               patch.object(inv, "_orders", return_value=[]),
               patch.object(inv, "_service_requests", return_value=[])):
             state = inv.state(db, waiter, "2026-11-30")

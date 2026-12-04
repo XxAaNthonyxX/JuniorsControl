@@ -4,6 +4,7 @@
     ["caja", "Caja"],
     ["area", "Responsable de área"],
     ["recepcion", "Recepción"],
+    ["proveedor", "Proveedor"],
     ["admin", "Administración"],
   ];
   const roleNames = Object.fromEntries(roles);

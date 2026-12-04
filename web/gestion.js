@@ -23,7 +23,95 @@
   const canReceive=()=>["admin","recepcion"].includes(S.user.role);
   const canDecideReceipt=()=>["admin","caja"].includes(S.user.role);
   const purchaseLotCode=day=>"LC-"+day.replaceAll("-","");
+  const replacementRef=row=>row.waste_id||row.replacement_waste_id?
+    label("ME",row.waste_id||row.replacement_waste_id):label("INC",row.claim||row.replacement_for);
   let receiptLot="";
+  let supplierArea="";
+
+  function supplierForm(contact){
+    const areas=S.areas||[];
+    const assignment='<fieldset class="full"><legend>Áreas del proveedor</legend>'+areas.map((area,i)=>
+      `<label class="check"><input type="checkbox" name="supplier_area_${i}" ${contact?.areas.includes(area)?"checked":""}> ${e(area)}</label>`).join("")+'</fieldset>';
+    modal(contact?"Editar proveedor":"Registrar proveedor",
+      input("supplier","Nombre","text",contact?.supplier||"","required maxlength=100")+
+      input("whatsapp","Teléfono de WhatsApp","tel",contact?"+"+contact.whatsapp:"","required maxlength=40")+
+      input("account_email","Correo de la cuenta del proveedor","email",contact?.account_email||"","maxlength=254")+assignment,
+      async values=>{
+        await run("gestion.supplier_save",{supplier:values.supplier,whatsapp:values.whatsapp,account_email:values.account_email,
+          ...(contact?{original:contact.supplier}:{}),areas:areas.filter((_,i)=>values["supplier_area_"+i])},"Proveedor guardado");
+        suppliers();
+      },"Guardar proveedor");
+  }
+
+  function suppliers(){
+    const areas=S.areas||[];
+    const contacts=rows("suppliers").filter(contact=>!supplierArea||contact.areas.includes(supplierArea));
+    const dialog=modal("Proveedores",'<div class="full">'+actions(
+      select("supplier_area_filter","Área",[["","Todas"],...areas.map(area=>[area,area])],supplierArea),
+      button("Registrar proveedor",()=>supplierForm(null),"primary"))+
+      table(["Proveedor","WhatsApp","Áreas",""],contacts.map(contact=>[
+        e(contact.supplier)+sub(contact.account_email||"Sin cuenta vinculada"),e("+"+contact.whatsapp),e(contact.areas.join(", ")||"Sin área asignada"),
+        button("Editar",()=>supplierForm(contact))+button("Ver catálogo",()=>supplierCatalog(contact))
+      ]),"No hay proveedores para esta vista.")+'</div>',null);
+    dialog.querySelector('[name="supplier_area_filter"]').onchange=event=>{
+      supplierArea=event.target.value;
+      suppliers();
+      dialog.querySelector('[name="supplier_area_filter"]').focus();
+    };
+  }
+
+  function supplierCatalog(contact){
+    const data=Object.entries(contact.prices||{}).map(([id,price])=>[item(Number(id)),price]);
+    modal("Catálogo · "+contact.supplier,actions(button("Registrar insumos",()=>registerSupplierItems(contact),"primary"))+
+      table(["Insumo","Precio unitario"],data.map(([i,price])=>
+        [e(i?.name),price==null?muted("Precio pendiente"):e(money(price)+" / "+i?.unit)]),"El catálogo aún no tiene insumos registrados."),null);
+  }
+
+  function registerSupplierItems(contact){
+    const options=rows("items").filter(i=>(!contact.areas.length||contact.areas.includes(i.area))&&!Object.hasOwn(contact.prices||{},i.id));
+    const list=table(["Insumo","Área","Precio inicial"],options.map(i=>[
+      `<label class="check"><input type="checkbox" name="item_${i.id}" data-catalog-item="${i.id}"> ${e(i.name)}</label>`,e(i.area),
+      `<label><input type="number" name="price_${i.id}" aria-label="Precio inicial de ${e(i.name)}" min="0.01" step="0.01" disabled> / ${e(i.unit)}</label>`
+    ]),"Todos los insumos de estas áreas ya figuran en el catálogo.");
+    const dialog=modal("Registrar insumos · "+contact.supplier,
+      note("Marca los insumos que vende. Puedes indicar el precio inicial o dejarlo pendiente para que el proveedor lo publique.")+
+      (!contact.areas.length?note("Las áreas del proveedor se asignarán según los insumos que elijas."):"")+list,
+      options.length?async v=>{
+        const items=options.filter(i=>v[`item_${i.id}`]).map(i=>({item_id:i.id,
+          unit_cents:v[`price_${i.id}`]?cents(v[`price_${i.id}`]):null}));
+        if(!items.length)throw Error("Marca al menos un insumo.");
+        await run("gestion.register_supplier_items",{supplier:contact.supplier,items},"Catálogo registrado");
+        supplierCatalog(rows("suppliers").find(p=>p.supplier===contact.supplier)||contact);
+      }:null,"Guardar catálogo");
+    dialog.querySelector('form').addEventListener('change',event=>{
+      const id=event.target.dataset.catalogItem;
+      if(id)event.currentTarget.elements[`price_${id}`].disabled=!event.target.checked;
+    });
+  }
+
+  pages["catalogo-proveedor"]=()=>{
+    const profile=S.supplier_profile;
+    if(!profile)return panel("Mi catálogo",note("Administración debe vincular tu correo a un proveedor."));
+    return panel(profile.supplier,table(["Insumo","Área","Precio unitario","Acciones"],rows("supplier_items").map(i=>[
+      e(i.name),e(i.area),i.unit_cents?e(money(i.unit_cents)+" / "+i.unit):muted(i.catalog_item_id?"Precio pendiente":"Sin ofrecer"),
+      actions(button(i.unit_cents?"Editar precio":i.catalog_item_id?"Publicar precio":"Ofrecer insumo",()=>modal(i.name,
+        input("price","Precio (S/) por "+i.unit,"number",i.unit_cents?i.unit_cents/100:"",'required min="0.01" step="0.01"'),
+        v=>run("gestion.supplier_price",{item_id:i.id,unit_cents:cents(v.price)},"Precio actualizado"))),
+        i.catalog_item_id?button("Dejar de ofrecer",()=>modal(i.name,note("El insumo dejará de aparecer en las nuevas cotizaciones."),
+          ()=>run("gestion.supplier_price",{item_id:i.id,remove:true},"Insumo retirado"))):""),
+    ]),"Administración debe asignar las áreas en las que vendes insumos."));
+  };
+
+  function purchaseWhatsApp(p){
+    const contact=rows("suppliers").find(x=>x.supplier.trim().toLowerCase()===p.supplier?.trim().toLowerCase());
+    if(!contact||!p.lines.length||p.status==="Rechazada")return "";
+    const message=[`Hola, ${contact.supplier}. Somos Juniors Pollos y Parrillas.`,
+      `Te compartimos el pedido ${p.code} del ${date(purchaseDayOf(p))}.`,"",
+      ...p.lines.map(line=>`• ${line.item_name} - ${purchaseQuantity(line)} a cobrar`),
+      ...(p.replacements||[]).map(line=>`• ${line.item_name} - ${qtyText(line,line.qty)} adicionales sin cargo (${replacementRef(line)})`),
+      "","Por favor, confirma la disponibilidad. Gracias."].join("\n");
+    return `<a class="btn secondary" href="https://wa.me/${e(contact.whatsapp)}?text=${e(encodeURIComponent(message))}" target="_blank" rel="noopener noreferrer">Enviar por WhatsApp</a>`;
+  }
 
   function confirmAction(title, text, action, payload, submit, message) {
     modal(title,note(text),()=>run("gestion."+action,payload,message),submit);
@@ -59,26 +147,38 @@
   function reviewReceipt(r, approve) {
     const verb=approve?"Aprobar recepción":"Rechazar recepción";
     const summary=[r.purchase_id?label("OC",r.purchase_id):r.code,r.supplier,
-      r.item_code,r.item_name,`${qtyText(r,r.qty)} previstos`].filter(Boolean).join(" · ");
+      r.item_code,r.item_name,`${purchaseQuantity(r)} previstos`].filter(Boolean).join(" · ");
     const cost=r.unit_cents!=null?note(`Costo por ${r.unit} ${money(r.unit_cents)}`):"";
+    const purchaseLot=r.purchase_day?input("purchase_lot_display","Lote de compra","text",
+      `${purchaseLotCode(r.purchase_day)} · ${date(r.purchase_day)}`,"readonly"):"";
     const unit=stockMeasure(r.item_name,r.unit,r).unit;
     const value=stockInputValue(r.item_name,r.unit,r.qty,r);
     const step=quantityInputStep(r.item_name,r,value);
+    const ingredient=item(r.item_id);
+    const chicken=approve&&!r.piece_milli&&(r.chicken_breast!=null||ingredient?.chicken_parts||item(ingredient?.base_id)?.chicken_parts);
+    const cuts=chicken?`<fieldset><legend>Cortes del mismo insumo</legend>
+      ${input("pecho","Cuartos de pecho aprobados","number",r.chicken_breast??0,'min="0" step="1" required')}
+      ${input("pierna","Cuartos de pierna aprobados","number",r.chicken_leg??0,'min="0" step="1" required')}
+      ${note(r.chicken_breast!=null?"La suma debe coincidir con la cantidad en buen estado.":
+        `Cada unidad aprobada equivale a ${ingredient?.factor||1} cuarto(s). Los cuartos restantes quedarán sin clasificar.`)}</fieldset>`:"";
     const received=input("received",`Cantidad entregada (${unit})`,"number",value,`required min="0" step="${step}"`);
     const approval=approve?input("approved",`Cantidad en buen estado (${unit})`,"number",value,
       `required min="${step==="any"?0:step}" max="${e(value)}" step="${step}"`)+
       input("expiry",r.perishable?"Vencimiento del lote aprobado":"Vencimiento, si corresponde","date","",r.perishable?"required":""):"";
-    const dialog=modal(`${verb} · ${r.item_name}`,note(summary)+cost+received+approval+
+    const dialog=modal(`${verb} · ${r.item_name}`,note(summary)+cost+purchaseLot+received+approval+cuts+
+      (r.replacement_for||r.replacement_waste_id?note("Reposición sin cargo · "+replacementRef(r)+". La cantidad comprada tiene su propio renglón."):"")+
+      input("supplier_lot","Lote indicado por el proveedor (si figura)","text",r.supplier_lot||"","maxlength=100")+
       input("reason",approve?"Motivo si hay faltantes o unidades rechazadas":"Motivo del rechazo","text","",
         approve?"maxlength=500":"required maxlength=500")+
       note(approve?"Solo la cantidad aprobada ingresará al stock. Las diferencias quedarán como solicitudes pendientes.":
         "Caja o Administración revisará el motivo de rechazo."),
       async v=>{
+        const chicken_cuts=chicken&&(Number(v.pecho)>0||Number(v.pierna)>0)?{pecho:v.pecho,pierna:v.pierna}:undefined;
         await run("gestion.receive",{id:r.id,version:r.version,received:stockQuantityPayload(r.item_name,r.unit,v.received,r,r.qty),
-          approved:stockQuantityPayload(r.item_name,r.unit,approve?v.approved:"0",r,r.qty),expiry:v.expiry,reason:v.reason},
+          approved:stockQuantityPayload(r.item_name,r.unit,approve?v.approved:"0",r,r.qty),expiry:v.expiry,reason:v.reason,supplier_lot:v.supplier_lot,chicken_cuts},
           approve?"Recepción aprobada · stock actualizado":"Solicitud de rechazo registrada");
         const issue=rows("incidents").find(x=>x.receipt_id===r.id);
-        if(!approve&&issue&&canReceive()) supplierWhatsApp(issue);
+        if(issue&&canReceive()) supplierWhatsApp(issue);
       },verb);
     dialog.querySelector("form").addEventListener("input",event=>{
       const field=event.target;
@@ -98,28 +198,80 @@
     const message=[
       `Hola, ${issue.supplier}. Somos Juniors Pollos y Parrillas.`,
       `Registramos una observación en la recepción ${reference}.`,
-      `Insumo: ${issue.item_name}.`,
+      `Insumo: ${issue.item_code} · ${issue.item_name}.`,
+      issue.purchase_day?`Lote de compras: ${purchaseLotCode(issue.purchase_day)}.`:"",
+      issue.supplier_lot?`Lote del proveedor: ${issue.supplier_lot}.`:"",
       ...differences,
       `Motivo: ${issue.reason}`,
-      "Por favor, confírmanos cómo podemos coordinar la reposición o el ajuste. Gracias.",
-    ].join("\n");
+      "Adjuntamos el informe de recepción. Por favor, confirma si puedes reponer las unidades o reembolsar el importe. Gracias.",
+    ].filter(Boolean).join("\n");
     const title="Notificar al proveedor por WhatsApp";
     const preview=note(issue.supplier+" · "+reference)+
       `<label class="field full"><span>Mensaje</span><textarea rows="7" readonly>${e(message)}</textarea></label>`;
     if(issue.whatsapp&&!edit){
       const url=`https://wa.me/${issue.whatsapp}?text=${encodeURIComponent(message)}`;
       modal(title,preview+note(`WhatsApp del proveedor +${issue.whatsapp}`)+actions(
+        button("Guardar informe en PDF",()=>printIncident(issue)),
         `<a class="btn primary" href="${e(url)}" target="_blank" rel="noopener noreferrer">Abrir WhatsApp</a>`,
-        button("Cambiar número",()=>supplierWhatsApp(issue,true),"link")),null);
+        button("Cambiar número",()=>supplierWhatsApp(issue,true),"link"))+
+        note("Guarda el PDF y adjúntalo en el chat del proveedor."),null);
       return;
     }
-    modal(title,preview+input("whatsapp","Número de WhatsApp con código de país","tel",
+    modal(title,preview+button("Guardar informe en PDF",()=>printIncident(issue))+input("whatsapp","Número de WhatsApp con código de país","tel",
       issue.whatsapp?`+${issue.whatsapp}`:"",'required maxlength="40" placeholder="+51"'),
       async v=>{
         await run("gestion.supplier_whatsapp",{id:issue.id,whatsapp:v.whatsapp},"WhatsApp del proveedor guardado");
         const updated=rows("incidents").find(x=>x.id===issue.id);
         if(updated&&canReceive()) supplierWhatsApp(updated);
       },"Guardar número");
+  }
+
+  function printIncident(x){
+    const fields=[
+      ["Proveedor",x.supplier],["Fecha de revisión",when(x.created)],["Responsable de recepción",x.actor],
+      ["Solicitud",x.code],["Recepción",label("RC",x.receipt_id)],
+      ["Orden de compra",x.purchase_id?label("OC",x.purchase_id):"Entrega manual"],
+      ["Lote de compras",x.purchase_day?purchaseLotCode(x.purchase_day):"No aplica"],
+      ["Lote del proveedor",x.supplier_lot||"Sin dato"],
+      ["Lote de las unidades aprobadas",x.lot_id?label("LT",x.lot_id):"No ingresó al inventario"],
+      ["Vencimiento registrado",x.expiry?date(x.expiry):"Sin dato"],
+      ["Insumo",x.item_code+" · "+x.item_name],["Área",x.area],
+      ["Cantidad pedida",qtyText(x,x.expected)],["Cantidad entregada",x.received==null?"Sin dato":qtyText(x,x.received)],
+      ["Cantidad aprobada",qtyText(x,x.approved)],["Cantidad rechazada",x.rejected==null?qtyText(x,x.claim_qty):qtyText(x,x.rejected)],
+      ["Cantidad faltante",x.missing==null?"Sin dato":qtyText(x,x.missing)],
+      ["Motivo de la observación",x.reason],
+    ];
+    printDocument(x.code,`<header class="purchase-print-heading"><p>Juniors · Pollos y parrillas</p>
+      <h1>Informe de recepción ${e(x.code)}</h1></header>`+
+      table(["Dato","Detalle"],fields.map(([name,value])=>[e(name),e(value)])));
+  }
+
+  function manageSupplierResponse(issue){
+    const refundPending=issue.supplier_outcome==="refund";
+    if(refundPending){
+      modal("Reembolso recibido · "+issue.code,note(issue.supplier+" · "+issue.item_name)+
+        input("amount","Importe recibido (S/)","number",issue.rejected_cost_cents/100,
+          `required min="0.01" max="${issue.rejected_cost_cents/100}" step="0.01"`)+
+        input("reference","Referencia del abono","text","","maxlength=120"),
+        v=>run("gestion.supplier_resolution",{id:issue.id,outcome:"refund_received",cents:cents(v.amount),reference:v.reference},
+          "Reembolso ingresado a la jornada de caja"),"Confirmar ingreso");
+      return;
+    }
+    const options=[...(issue.claim_qty>0?[["replacement","Se enviará en la siguiente compra"]]:[]),
+      ...(issue.rejected_cost_cents>0?[["refund","El proveedor hará un reembolso"]]:[]),
+      ["declined","El proveedor rechazó la solicitud"]];
+    modal("Respuesta del proveedor · "+issue.code,note(issue.supplier+" · "+issue.item_name)+
+      select("outcome","Respuesta",[["","Selecciona una opción"],...options])+
+      input("resolution","Detalle o referencia de la respuesta","text","","required maxlength=500"),
+      v=>run("gestion.supplier_resolution",{id:issue.id,outcome:v.outcome,resolution:v.resolution},"Respuesta guardada"));
+  }
+
+  function supplierStatus(issue){
+    if(issue.supplier_outcome==="replacement")return issue.recovered>=issue.claim_qty?"Reposición recibida":
+      issue.recovered>0?"Reposición parcial":"Reposición pendiente";
+    if(issue.supplier_outcome==="refund")return issue.refund_cents?"Reembolso recibido":"Reembolso pendiente";
+    if(issue.supplier_outcome==="declined")return "Proveedor rechazó";
+    return issue.status;
   }
 
   function resolveIncident(x,approve) {
@@ -132,8 +284,9 @@
 
   function receiptTable(deliveries) {
     return table(["Producto","Cantidad prevista","Revisión","Acciones"],deliveries.map(r=>[
-      `<strong>${e(r.item_name)}</strong>`+sub([r.item_code,r.area,r.code,r.purchase_id?label("OC",r.purchase_id):null,r.supplier].filter(Boolean).join(" · ")),
-      e(qtyText(r,r.qty)),
+      `<strong>${e(r.item_name)}</strong>`+sub([r.item_code,r.area,r.code,r.purchase_id?label("OC",r.purchase_id):null,r.supplier].filter(Boolean).join(" · "))+
+        (r.chicken_breast!=null?sub(purchaseQuantity(r)):""),
+      e(qtyText(r,r.qty))+(r.replacement_for||r.replacement_waste_id?sub("Reposición sin cargo · "+replacementRef(r)):""),
       badge(r.status)+(r.approved!==null?sub((r.received!=null?qtyText(r,r.received)+" entregados · ":"")+
         qtyText(r,r.approved)+" aprobados")+sub(when(r.reviewed_at)+" · "+r.reviewer):""),
       r.status==="Pendiente"&&canReceive()?actions(
@@ -179,19 +332,24 @@
         sub(when(x.created)+" · "+x.actor),e(x.item_name)+sub(x.supplier),e(qtyText(x,x.qty))+
         (x.missing!=null?sub(qtyText(x,x.missing)+" faltantes · "+qtyText(x,x.rejected)+" rechazados"):""),e(x.reason)+
         (x.resolution?sub(x.resolution)+sub(when(x.closed)+" · "+x.closer):""),
-        actions(badge(x.status),canDecideReceipt()&&!x.closed?button("Admitir",()=>resolveIncident(x,true),"primary"):"",
-          canDecideReceipt()&&!x.closed?button("Denegar",()=>resolveIncident(x,false)):"",
+        actions(badge(supplierStatus(x)),button("PDF por insumo",()=>printIncident(x)),
+          canDecideReceipt()&&!x.supplier_outcome&&x.decision!==0?button("Registrar respuesta",()=>manageSupplierResponse(x),"primary"):"",
+          canDecideReceipt()&&x.supplier_outcome==="refund"&&!x.refund_cents?button("Reembolso recibido",()=>manageSupplierResponse(x),"primary"):"",
+          canDecideReceipt()&&!x.closed?button("Denegar solicitud interna",()=>resolveIncident(x,false)):"",
           canReceive()?button("Notificar por WhatsApp",()=>supplierWhatsApp(x)):"")
       ]),"Aún no se han registrado diferencias de recepción.")));
   };
 
+  function wasteMeasure(item,lot){
+    return lot.piece_milli?{...item,display_unit:item.display_unit||"piezas",display_unit_milli:lot.piece_milli}:item;
+  }
   function newWaste() {
     const assigned=S.inventory_access_areas;
     const availableItems=new Map(rows("items").filter(i=>admin() || assigned.includes(i.area)).map(i=>[i.id,i]));
     const stockLots=new Map();
     for(const lot of rows("lots")){
       const i=availableItems.get(lot.item_id);
-      if(!i||stockUsableValue(i.name,i.unit,lot.available,i)<=0)continue;
+      if(!i||stockUsableValue(i.name,i.unit,lot.available,wasteMeasure(i,lot))<=0)continue;
       if(!stockLots.has(i.id))stockLots.set(i.id,[]);
       stockLots.get(i.id).push(lot);
     }
@@ -217,7 +375,8 @@
         const selected=item(Number(v.item_id));
         const lot=stockLots.get(selected?.id)?.find(x=>x.id===Number(v.lot));
         if (!lot) throw Error("Selecciona un lote con existencias.");
-        const qty=stockQuantityPayload(selected.name,selected.unit,v.qty,selected);
+        const qty=stockQuantityPayload(selected.name,selected.unit,v.qty,wasteMeasure(selected,lot));
+        if(lot.piece_milli)qty.piece=true;
         return run("gestion.waste",{item_id:lot.item_id,lot_id:lot.id,qty,occurred_on:v.occurred_on,reason:v.reason},"Merma reportada");
       },"Enviar a revisión");
     const form=dialog.querySelector("form");
@@ -240,16 +399,17 @@
         quantityLabel.textContent="Cantidad afectada";
         return;
       }
-      quantityField.max=stockUsableValue(selected.name,selected.unit,lot.available,selected);
-      quantityLabel.textContent=`Cantidad afectada (${stockMeasure(selected.name,selected.unit,selected).unit})`;
-      setItemQuantityStep(quantityField,selected.name,false,null,selected);
+      const measure=wasteMeasure(selected,lot);
+      quantityField.max=stockUsableValue(selected.name,selected.unit,lot.available,measure);
+      quantityLabel.textContent=`Cantidad afectada (${stockMeasure(selected.name,selected.unit,measure).unit})`;
+      setItemQuantityStep(quantityField,selected.name,false,null,measure);
     };
     const updateLots=()=>{
       const selected=item(Number(itemField.value));
       const lots=stockLots.get(selected?.id)||[];
       lotField.disabled=!lots.length;
       lotField.replaceChildren(new Option(lots.length?"Selecciona un lote":"Selecciona primero un insumo",""),...lots.map(lot=>
-        new Option(`${lot.code} · ${qtyText(selected,lot.available)} disponibles · ${lot.expiry?"Vence "+date(lot.expiry):"Sin vencimiento"}`,lot.id)));
+        new Option(`${lot.code}${lot.chicken_cut?" · "+lot.chicken_cut:""} · ${qtyText(wasteMeasure(selected,lot),lot.available)} disponibles${lot.piece_milli?" · "+fmt(lot.piece_milli*gramsFactor(selected)/1000)+" g por pieza":""} · ${lot.expiry?"Vence "+date(lot.expiry):"Sin vencimiento"}`,lot.id)));
       updateLimit();
     };
     itemField.addEventListener("change",updateLots);
@@ -269,7 +429,7 @@
     const summary=wasteQuantity(x)+" de "+x.item_name+lot+". "+x.reason+".";
     if(approve){
       modal(verb+" "+x.code,note(summary)+
-        note("El costo del lote se descontará de la ganancia de la jornada. Si el lote carece de precio, ingresa el costo de toda la cantidad descartada.")+
+        note("La aprobación descuenta las unidades del lote. El costo se cargará en Caja cuando registres que el proveedor no reconoció la merma.")+
         input("amount","Costo total si el lote carece de precio (S/)","number","",numberAttrs),
         v=>run("gestion.review_waste",{id:x.id,approve,cost_cents:v.amount?cents(v.amount):null},"Merma aprobada"),verb);
     }else{
@@ -278,17 +438,44 @@
     }
   }
 
+  function wasteSupplierAnswer(x){
+    modal("¿El proveedor reconoció el mal estado? · "+x.code,
+      note([x.lot_id?"Lote de inventario "+label("LT",x.lot_id):"",x.claim_purchase_day?purchaseLotCode(x.claim_purchase_day):"",
+        x.claim_supplier||"Sin proveedor de compra vinculado",x.claim_supplier_lot?"Lote del proveedor "+x.claim_supplier_lot:""].filter(Boolean).join(" · "))+
+      select("answer","Respuesta",[["","Selecciona una respuesta"],["yes","Sí"],["no","No"]],x.supplier_recognized==null?"":x.supplier_recognized?"yes":"no")+
+      (!x.has_cost?input("cost","Costo total de la merma si la respuesta es No (S/)","number","",numberAttrs):"")+
+      note(x.claim_supplier?"Si responde Sí, se añadirá una reposición sin cargo en la siguiente compra al mismo proveedor que incluya este insumo.":
+        "Puedes guardar la respuesta. La reposición requiere que el lote tenga un proveedor de compra vinculado.")+
+      (x.replacement_sent?note("Cambiar a No cancela la reposición pendiente en Recepción."):""),
+      v=>{
+        if(!v.answer)throw Error("Selecciona Sí o No.");
+        return run("gestion.answer_waste_supplier",{id:x.id,approve:v.answer==="yes",previous:x.supplier_recognized,
+          cost_cents:v.cost?cents(v.cost):null},"Respuesta guardada");
+      });
+  }
+
   pages.mermas = () => {
     const data=rows("wastes");
     return panel("Reportes de merma",table(["Reporte","Lote e insumo","Cantidad","Motivo","Estado",""],data.map(x=>[
       e(x.code)+sub(date(x.occurred_on||x.created))+sub("Registro: "+when(x.created)),e(x.item_name)+sub(x.lot_id?label("LT",x.lot_id):x.area),
-      e(wasteQuantity(x)),e(x.reason)+sub(x.actor),badge(x.status),
-      admin()&&x.status==="Pendiente"?actions(button("Aprobar",()=>reviewWaste(x,true)),button("Rechazar",()=>reviewWaste(x,false))):muted(x.reviewer)
+      e(wasteQuantity(x)),e(x.reason)+sub(x.actor),badge(x.status)+(x.status==="Aprobada"?sub(
+        x.supplier_recognized==null?"Respuesta pendiente":!x.supplier_recognized?"Pérdida registrada en Caja":
+          x.replacement_complete?"Reposición recibida":x.replacement_sent?"Reposición enviada":x.claim_supplier?"Reposición sin cargo pendiente":"Reconocida · sin proveedor vinculado"):""),
+      admin()&&x.status==="Pendiente"?actions(button("Aprobar",()=>reviewWaste(x,true)),button("Rechazar",()=>reviewWaste(x,false))):
+        muted(x.reviewer)+(admin()&&x.status==="Aprobada"?actions(
+          !x.replacement_received_m?button(x.supplier_recognized==null?"¿El proveedor reconoció el mal estado?":"Cambiar respuesta del proveedor",()=>wasteSupplierAnswer(x)):"",
+          !x.replacement_sent?button("Deshacer aprobación",()=>confirmAction("Deshacer aprobación · "+x.code,
+            "La merma volverá a Pendiente y sus unidades quedarán reservadas en el lote original.","undo_waste",{id:x.id},"Deshacer aprobación","La merma volvió a Pendiente")):""):"")
     ]),"Aún no se han reportado mermas."),button("Reportar merma",newWaste,"primary"));
   };
 
   const purchaseDayOf = purchase => purchase.purchase_day || purchase.created.slice(0,10);
+  const purchaseQuantity = line => line.chicken_breast==null?qtyText(line,line.qty):
+    `${line.qty} cuartos (${line.chicken_breast} de pecho y ${line.chicken_leg} de pierna)`;
   let selectedPurchaseDay="";
+  const gramsFactor=i=>potatoStep(i.name||i.item_name,i.unit)?0:
+    ["kg","kgs","kilo","kilos","kilogramo","kilogramos"].includes(i.unit.toLowerCase())?1000:
+    ["g","gramo","gramos"].includes(i.unit.toLowerCase())?1:0;
 
   function purchaseForm(p, {day=S.calendar_today||S.today, source=null}={}) {
     const current=new Map((p?.lines||[]).map(x=>[x.item_id,x]));
@@ -299,28 +486,42 @@
       p.lines.map(x=>({...x,name:x.item_name}));
     const delegables=[["","Sin asignar"],...rows("users").filter(x=>x.active&&["admin","caja"].includes(x.role)).map(x=>[x.id,x.name])];
     const assigned=admin()?select("assignee_id","Responsable delegado",delegables,p?.assignee_id||source?.assignee_id||""):"";
-    const headers=admin()?["Insumo","Existencias","Cantidad","S/ por unidad"]:["Insumo","Cantidad","S/ por unidad"];
+    const headers=["Insumo",...(admin()?["Existencias"]:[]),"Cantidad","Precio de referencia","Importe"];
     const lines = table(headers,options.map(x=>{
       const line=current.get(x.item_id);
       const n=x.item_id;
       const unit=stockMeasure(x.name,x.unit,x).unit;
-      const value=stockInputValue(x.name,x.unit,line?.qty,x);
+      const factor=gramsFactor(x);
+      const weight=line?(line.piece_milli?line.piece_milli*factor/1000:""):(factor?x.default_piece_grams??"":"");
+      const value=stockInputValue(x.name,x.unit,line?.qty,line||x);
       const step=quantityInputStep(x.name,x,value||null);
-      return [e(x.name)+sub(unit),
+      const chicken=!!(x.chicken_parts||x.is_chicken_quarter);
+      const cuts=chicken?["pecho","pierna"].map((cut,index)=>
+        `<label class="sub">Cuartos de ${cut} <input name="cut_${cut}${n}" data-purchase-cut="${n}" type="number" min="0" step="1" value="${e((index?line?.chicken_leg:line?.chicken_breast)??"")}" style="width:6em"></label>`).join(""):"";
+      return [e(x.name)+sub(unit)+(!factor&&x.default_piece_grams?sub(`Peso habitual: ${fmt(x.default_piece_grams)} g`):""),
         ...(admin()?[badge(x.critical?"Crítico":"Normal")+sub(`${qtyText(x,x.available)} disponibles · mínimo ${qtyText(x,x.minimum)}`)]:[]),
-        `<label><input aria-label="Cantidad de ${e(x.name)} (${e(unit)})" name="q${n}" data-purchase-qty="${n}" type="number" min="0" step="${step}" value="${e(value)}" style="width:7em"> ${e(unit)}</label>`,
-        `<label><input aria-label="Costo de ${e(x.name)} por ${e(x.unit)}" name="c${n}" type="number" min="0" step="0.01" value="${e(line?line.unit_cents/100:"")}" style="width:7em"> / ${e(x.unit)}</label>`];
+        cuts+`<label><input aria-label="Cantidad de ${e(x.name)}" name="q${n}" data-purchase-qty="${n}" type="number" min="0" step="${step}" value="${e(value)}" ${chicken?"readonly":""} style="width:7em"> <span data-purchase-unit="${n}">${e(chicken?"cuartos en total":unit)}</span></label>`+
+        (factor&&!chicken?`<label class="sub">Gramos por pieza <input aria-label="Gramos por pieza de ${e(x.name)}" name="w${n}" type="number" min="1" step="1" placeholder="Sin pesar" value="${e(weight)}" ${p?.sent_at&&line?'readonly':''} style="width:6em"></label>`:""),
+        `<label><input aria-label="Costo de ${e(x.name)} por ${e(x.unit)}" name="c${n}" type="number" min="0" step="0.01" value="${e(line?line.unit_cents/100:"")}" style="width:7em"> / ${e(x.unit)}</label>`,
+        `<output data-purchase-amount="${n}" aria-label="Importe de ${e(x.name)}">—</output><small class="sub" data-purchase-base="${n}"></small>`];
     }),"Agrega insumos al inventario para preparar la compra.");
     const lotDay=p?purchaseDayOf(p):source?purchaseDayOf(source):day;
     const dialog=modal(p?"Editar "+p.code:source?"Ampliar "+source.code:"Nueva hoja de compra",
       note(`Lote ${purchaseLotCode(lotDay)} · ${date(lotDay)}`)+
       (p&&p.sent_at?note("Los cambios se aplican a Recepción. Conserva las cantidades ya tramitadas y sus costos."):"")+
-      input("supplier","Proveedor","text",p?.supplier||source?.supplier||"","maxlength=100")+assigned+
-      '<div class="full">'+note("Completa la cantidad y el costo unitario de los insumos que deseas comprar.")+lines+'</div>',
+      input("supplier","Proveedor","text",p?.supplier||source?.supplier||"",'maxlength=100 list="purchase-suppliers"')+
+      '<datalist id="purchase-suppliers">'+rows("suppliers").map(x=>`<option value="${e(x.supplier)}">${e(x.areas.join(", "))}</option>`).join("")+'</datalist>'+assigned+
+      '<div class="full">'+note("El importe se calcula según la cantidad y el precio por kg, litro o unidad de referencia.")+lines+
+      '<div class="total"><strong>Total de la compra</strong><output data-purchase-total aria-live="polite"></output></div></div>',
       v=>{
-        const details=options.filter(x=>Number(v["q"+x.item_id])>0).map(x=>({
-          item_id:x.item_id,qty:stockQuantityPayload(x.name,x.unit,v["q"+x.item_id],x,current.get(x.item_id)?.qty),unit_cents:cents(v["c"+x.item_id]||0)
-        }));
+        const details=options.filter(x=>Number(v["q"+x.item_id])>0).map(x=>{
+          const id=x.item_id,line=current.get(id);
+          const unit_cents=cents(v["c"+id]||0);
+          if(v["w"+id])return {item_id:id,qty:v["q"+id],piece_grams:v["w"+id],unit_cents};
+          if(v["cut_pecho"+id]||v["cut_pierna"+id])return {item_id:id,qty:v["q"+id],unit_cents,
+            chicken_cuts:{pecho:v["cut_pecho"+id]||0,pierna:v["cut_pierna"+id]||0}};
+          return {item_id:id,qty:stockQuantityPayload(x.name,x.unit,v["q"+id],x,line?.qty),unit_cents};
+        });
         const payload={supplier:v.supplier,lines:details};
         if (admin()) payload.assignee_id=v.assignee_id;
         if (p) { payload.id=p.id; payload.version=p.version; }
@@ -329,54 +530,130 @@
         return run(p?"gestion.edit_purchase":"gestion.purchase",payload,"Hoja de compra guardada");
       },"Guardar hoja");
     const byId=new Map(options.map(option=>[option.item_id,option]));
-    dialog.querySelector("form").addEventListener("input",event=>{
-      const field=event.target;
-      if(!field.dataset.purchaseQty)return;
-      const id=Number(field.dataset.purchaseQty);
-      const selected=byId.get(id);
-      const previous=stockInputValue(selected.name,selected.unit,current.get(id)?.qty,selected);
-      setItemQuantityStep(field,selected.name,true,previous||null,selected);
+    const form=dialog.querySelector("form");
+    const previews=options.map(option=>{
+      const id=option.item_id;
+      return {option,amount:form.elements[`q${id}`],price:form.elements[`c${id}`],weight:form.elements[`w${id}`],
+        unit:form.querySelector(`[data-purchase-unit="${id}"]`),
+        output:form.querySelector(`[data-purchase-amount="${id}"]`),base:form.querySelector(`[data-purchase-base="${id}"]`)};
     });
+    const totalOutput=form.querySelector("[data-purchase-total]");
+    function updateAmounts(){
+      let total=0, pending=false;
+      for(const {option,amount,price,weight,unit,output,base} of previews){
+        const id=option.item_id;
+        const qty=stockQuantityPayload(option.name,option.unit,amount.value,option,current.get(id)?.qty);
+        const measure=stockMeasure(option.name,option.unit,option);
+        const weighed=!!weight?.value;
+        unit.textContent=option.chicken_parts||option.is_chicken_quarter?"cuartos en total":weighed?option.display_unit||"piezas":measure.unit;
+        if(weighed)amount.step="1";
+        const milli=weighed?Math.round(Number(amount.value)*Number(weight.value)*1000/gramsFactor(option)):
+          typeof qty==="object"?Math.round(Number(qty.value)*(qty.unit_milli||1)):Math.round(Number(qty)*1000);
+        base.textContent=milli>0&&(weighed||measure.factor!==1)?`${fmt(milli/1000)} ${option.unit}`:"";
+        output.textContent="—";
+        if(!(Number(amount.value)>0))continue;
+        if(!price.value||!price.validity.valid||!amount.validity.valid||(weighed&&!weight.validity.valid)){pending=true;continue}
+        const line=Math.floor((milli*cents(price.value)+500)/1000);
+        output.textContent=money(line);
+        if(weighed)base.textContent+=` · ${money(Math.round(cents(price.value)*Number(weight.value)/gramsFactor(option)))} por pieza`;
+        total+=line;
+      }
+      totalOutput.textContent=money(total)+(pending?" · importe pendiente":"");
+    }
+    function loadQuote(){
+      const name=form.elements.supplier.value.trim().toLowerCase();
+      const prices=rows("suppliers").find(x=>x.supplier.toLowerCase()===name)?.prices;
+      for(const {item_id:id} of options){
+        const line=current.get(id), amount=form.elements[`q${id}`], price=form.elements[`c${id}`];
+        const locked=p?.sent_at&&p.supplier.toLowerCase()===name&&line;
+        const unavailable=prices!=null&&!locked&&!Object.hasOwn(prices,id);
+        const breast=form.elements["cut_pecho"+id],leg=form.elements["cut_pierna"+id];
+        amount.readOnly=!!breast||unavailable;
+        if(breast)breast.readOnly=leg.readOnly=unavailable;
+        price.readOnly=!!locked;
+        if(prices!=null&&(!line||p.supplier.toLowerCase()!==name))price.value=prices[id]!=null?prices[id]/100:"";
+      }
+    }
+    form.elements.supplier.addEventListener("input",loadQuote);
+    loadQuote();
+    form.addEventListener("input",event=>{
+      const field=event.target;
+      if(field.dataset.purchaseCut){
+        const id=field.dataset.purchaseCut;
+        form.elements["q"+id].value=Number(form.elements["cut_pecho"+id].value)+Number(form.elements["cut_pierna"+id].value);
+      }
+      if(field.dataset.purchaseQty){
+        const id=Number(field.dataset.purchaseQty);
+        const selected=byId.get(id);
+        const previous=stockInputValue(selected.name,selected.unit,current.get(id)?.qty,selected);
+        setItemQuantityStep(field,selected.name,true,previous||null,selected);
+      }
+      updateAmounts();
+    });
+    updateAmounts();
   }
 
   function purchaseDetails(p) {
     const details=table(["Insumo","Cantidad","Costo unitario","Importe"],p.lines.map(l=>[
-      e(l.item_name),e(qtyText(l,l.qty)),e(money(l.unit_cents)+" / "+l.unit),e(money(l.total_cents))]),"Sin renglones.");
+      e(l.item_name),e(purchaseQuantity(l)),e(money(l.unit_cents)+" / "+l.unit),e(money(l.total_cents))]),"Sin renglones.");
     modal("Detalle de "+p.code,'<div class="full">'+note((p.supplier||"Proveedor pendiente")+" · "+p.status)+
-      details+note("Total "+money(p.total_cents))+
+      details+purchaseReplacementSummary(p)+note("Total "+money(p.total_cents))+
       actions(button("Exportar PDF",()=>printPurchases(purchaseDayOf(p),[p],p.code),"primary"),
-        button("Exportar CSV",()=>downloadPurchase(p)))+'</div>',null);
+        button("Exportar CSV",()=>downloadPurchase(p)),purchaseWhatsApp(p))+'</div>',null);
+  }
+
+  function purchaseReplacementSummary(p){
+    const replacements=p.replacements||[];
+    if(!replacements.length)return "";
+    const grouped=new Map();
+    for(const line of replacements){
+      if(!grouped.has(line.item_id))grouped.set(line.item_id,{line,qty:0,claims:[]});
+      const entry=grouped.get(line.item_id);
+      entry.qty+=line.qty;
+      entry.claims.push(replacementRef(line));
+    }
+    return '<p><strong>Reposiciones sin cargo</strong></p>'+
+      table(["Insumo","Compra","Reposición","Total a entregar","Solicitud"],[...grouped.values()].map(({line,qty,claims})=>{
+        const purchased=p.lines.find(x=>x.item_id===line.item_id).qty;
+        return [e(line.item_name),e(qtyText(line,purchased)),e(qtyText(line,qty)),
+          e(qtyText(line,purchased+qty)),e(claims.join(", "))];
+      }))+(p.sent_at?"":note("Se vinculan al confirmar la primera compra que coincida con el proveedor y el insumo."));
   }
 
   function downloadPurchase(p) {
     const sheet = [
       ["Orden","Fecha","Proveedor","Estado"],[p.code,when(p.created),p.supplier,p.status],[],
-      ["Insumo","Unidad","Cantidad","Unidad de cotización","Precio unitario (S/)","Importe (S/)"],
+      ["Insumo","Unidad","Cantidad","Unidad de cotización","Precio unitario (S/)","Importe (S/)","Cuartos de pecho","Cuartos de pierna"],
       ...p.lines.map(l=>[l.item_name,stockMeasure(l.item_name,l.unit,l).unit,stockInputValue(l.item_name,l.unit,l.qty,l),
-        l.unit,(l.unit_cents/100).toFixed(2),(l.total_cents/100).toFixed(2)]),
+        l.unit,(l.unit_cents/100).toFixed(2),(l.total_cents/100).toFixed(2),l.chicken_breast??"",l.chicken_leg??""]),
       ["Total (S/)","","","","",(p.total_cents/100).toFixed(2)]
     ];
     exportCsv(p.code+".csv",sheet);
   }
 
   function printPurchases(day, purchases, code=purchaseLotCode(day)) {
-    const output=document.createElement("section");
-    output.id="purchase-print";
     const wholeLot=code===purchaseLotCode(day);
     const total=purchases.reduce((sum,p)=>sum+p.total_cents,0);
     const orders=purchases.map(p=>`<section class="purchase-print-order">
       ${wholeLot?`<h2>Hoja ${e(p.code)}</h2>`:""}
       <p>${e(p.supplier||"Proveedor por definir")} · ${e(p.status)} · Revisión ${e(p.version)}</p>
       ${table(["Insumo","Cantidad","Precio unitario","Importe"],p.lines.map(l=>[
-        e(l.item_name),e(qtyText(l,l.qty)),e(money(l.unit_cents)+" / "+l.unit),e(money(l.total_cents)),
+        e(l.item_name),e(purchaseQuantity(l)),e(money(l.unit_cents)+" / "+l.unit),e(money(l.total_cents)),
       ]),"Esta hoja no contiene insumos.")}
+      ${purchaseReplacementSummary(p)}
       ${purchases.length>1?`<p class="purchase-print-total">Subtotal <strong>${e(money(p.total_cents))}</strong></p>`:""}
     </section>`).join("");
-    output.innerHTML=`<header class="purchase-print-heading">
+    printDocument(code,`<header class="purchase-print-heading">
       <p>Juniors · Pollos y parrillas</p>
       <h1>${wholeLot?"Lote de compras":"Hoja de compra"} ${e(code)}</h1>
       <p>${wholeLot?"":`Lote ${e(purchaseLotCode(day))} · `}${e(date(day))}</p>
-    </header>${orders}<p class="purchase-print-total purchase-print-grand">Total <strong>${e(money(total))}</strong></p>`;
+    </header>${orders}<p class="purchase-print-total purchase-print-grand">Total <strong>${e(money(total))}</strong></p>`);
+  }
+
+  function printDocument(code,html){
+    const output=document.createElement("section");
+    output.id="purchase-print";
+    output.innerHTML=html;
     const oldTitle=document.title;
     document.body.append(output);
     document.body.classList.add("printing-purchase");
@@ -391,7 +668,8 @@
 
   function confirmPurchase(purchase) {
     modal("Confirmar compra · "+purchase.code,
-      note(`Se comprometerán ${money(purchase.total_cents)}. En Recepción aparecerá una fila por insumo de ${purchase.supplier}.`),
+      note(`Se comprometerán ${money(purchase.total_cents)}. En Recepción aparecerán los insumos de ${purchase.supplier}.`)+
+      purchaseReplacementSummary(purchase),
       async ()=>{
         await run("gestion.dispatch",{id:purchase.id,version:purchase.version},"Compra confirmada · recepción pendiente");
         receiptLot=purchaseDayOf(purchase);
@@ -414,7 +692,7 @@
 
   function purchaseActions(p) {
     const draft=p.status==="Borrador";
-    const info=button("Detalle",()=>purchaseDetails(p));
+    const info=button("Detalle",()=>purchaseDetails(p))+purchaseWhatsApp(p);
     if(purchaseDayOf(p)!==(S.calendar_today||S.today))return info;
     const edit=draft||p.status==="Enviada"||p.status==="Recibida"?button("Editar",()=>purchaseForm(p)):"";
     const approval=approve=>confirmAction((approve?"Aprobar ":"Rechazar ")+p.code,
@@ -447,9 +725,32 @@
     const items=table(["Insumo","Disponible","Mínimo","Compra sugerida"],r.lines.map(l=>[
       e(l.item_name),e(qtyText(l,l.available)),e(qtyText(l,l.minimum)),e(qtyText(l,l.suggested))
     ]),"Todos los insumos superaban el mínimo en el momento del informe.");
+    const sent=r.sent_purchases||[];
     modal("Faltantes · "+r.code,'<div class="full">'+note(when(r.created)+" · Hora de Lima")+
-      items+'</div>',null);
+      items+(sent.length?note("Compras enviadas · "+sent.join(", ")):"")+'</div>',
+      r.lines.length&&!sent.length?()=>previewShortage(r):null,"Enviar lista de compras");
   };
+
+  async function previewShortage(r){
+    const plan=await api("gestion.preview_shortage_purchase",{id:r.id});
+    const canSend=plan.lines.some(l=>l.qty_m);
+    const lines=plan.lines.map(l=>[
+      e(l.item_name),e(l.display_unit_milli&&l.needed_m%l.display_unit_milli?`${fmt(l.needed_m/1000)} ${l.unit}`:qtyText(l,l.needed_m/1000)),
+      e(qtyText(l,l.qty_m/1000)),
+      l.supplier?e(l.supplier)+sub(l.source):muted(l.needed_m?"Sin cotización":"Cubierto"),
+      l.qty_m?e(money(l.total_cents)):muted("—")
+    ]);
+    modal("Enviar lista de compras · "+r.code,`<div class="full">${note(purchaseLotCode(plan.day)+" · "+date(plan.day))}
+      ${note(`Saldo ${money(plan.available_cents)} · Total de compra ${money(plan.total_cents)} · Quedará ${money(plan.available_cents-plan.total_cents)}`)}
+      ${table(["Insumo","Pendiente de cubrir","A comprar","Proveedor","Importe"],lines)}
+      ${note(canSend?"Si el saldo es insuficiente, se procura cubrir la misma proporción de cada faltante y se redistribuye el saldo según las cantidades que se puedan comprar.":
+        "No hay cantidades para enviar con las cotizaciones, el saldo y las existencias actuales.")}</div>`,
+      canSend?async()=>{
+        const result=await run("gestion.send_shortage_purchase",{id:r.id,signature:plan.signature},"Lista de compras enviada a Recepción");
+        receiptLot=result.day;
+        go("recepcion");
+      }:null,"Enviar a Recepción");
+  }
 
   pages.compras = () => {
     const purchases=rows("purchases");
@@ -466,7 +767,8 @@
       period+table(["Orden","Proveedor","Responsable","Total","Estado",""],lot.map(p=>[
         e(p.code)+sub(when(p.created)),e(p.supplier||"Por definir")+sub(p.origin),e(p.assignee||"Administración"),
         e(money(p.total_cents)),badge(p.status),purchaseActions(p)
-      ]),"Este lote todavía no tiene hojas de compra."),admin()&&day===today?button("Nueva compra",()=>purchaseForm(null,{day}),"primary"):"");
+      ]),"Este lote todavía no tiene hojas de compra."),admin()?button("Proveedores",suppliers)+
+        (day===today?button("Nueva compra",()=>purchaseForm(null,{day}),"primary"):""):"");
     if (!admin()) return procurement;
     const reports=panel("Informes de faltantes",
       '<p class="muted">Conteo diario a las '+e(S.schedule)+' (Lima), mientras la aplicación esté en ejecución.</p>'+

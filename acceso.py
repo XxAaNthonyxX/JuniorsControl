@@ -59,7 +59,7 @@ def _email(payload):
     return value
 
 
-def _role_area(payload):
+def _role_area(payload, db=None):
     role = payload.get("role")
     if not isinstance(role, str) or role not in ROLES:
         raise ValueError("Selecciona un rol válido.")
@@ -72,7 +72,7 @@ def _role_area(payload):
     elif role == "atencion":
         area = ATTENTION_AREA
     elif role == "area":
-        area = responsible_area(area)
+        area = responsible_area(area,db)
         if not area:
             raise ValueError("Selecciona el área a la que pertenece esta cuenta.")
     elif area.casefold() == "horno":
@@ -305,7 +305,7 @@ def _invite(db, payload):
                 "Si olvidaste tu contraseña, selecciona «Recuperar contraseña» al iniciar sesión.")
         return {"message": "Enlace de acceso reenviado.",
                 "_send_invite": lambda: _send_email(smtp["email"], smtp["protected"], email, "Tu acceso a JuniorsControl", body)}
-    role, area = _role_area(payload)
+    role, area = _role_area(payload,db)
     code = _new_code()
     db.execute("DELETE FROM auth_invites WHERE email=?", (email,))
     db.execute("INSERT INTO auth_invites(email,role,area,digest,expires_at) VALUES(?,?,?,?,?)",
@@ -356,7 +356,7 @@ def _delete_user(db, user, payload):
 
 def _update_user(db, user, payload):
     user_id = _target_user(db, payload)["id"]
-    role, area = _role_area(payload)
+    role, area = _role_area(payload,db)
     active = payload.get("active")
     if active not in (True, False, "0", "1"):
         raise ValueError("Selecciona el estado de la cuenta.")

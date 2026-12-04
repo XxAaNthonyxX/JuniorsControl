@@ -309,6 +309,9 @@ def preparar(db):
             db.execute((ROOT/"sql/tragos_stock_manual_v38.sql").read_text(encoding="utf8"))
             version = 38
         if version == 38:
+            db.execute((ROOT/"sql/catalogos_operativos_v39.sql").read_text(encoding="utf8"))
+            version = 39
+        if version == 39:
             return
         if version != 2:
             raise ValueError("Versión de esquema incompatible.")
@@ -355,3 +358,4 @@ def preparar(db):
     db.execute((ROOT/"sql/registro_catalogo_proveedor_v36.sql").read_text(encoding="utf8"))
     db.execute((ROOT/"sql/delivery_cortes_carta_v37.sql").read_text(encoding="utf8"))
     db.execute((ROOT/"sql/tragos_stock_manual_v38.sql").read_text(encoding="utf8"))
+    db.execute((ROOT/"sql/catalogos_operativos_v39.sql").read_text(encoding="utf8"))

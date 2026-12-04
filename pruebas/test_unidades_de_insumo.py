@@ -7,7 +7,7 @@ import inventario as inv
 
 
 class TestUnidadesDeInsumo(TestCase):
-    def test_registrar_y_editar_insumo_sin_categoria(self):
+    def test_registrar_sin_categoria_y_conservar_categoria_al_editar(self):
         values={"name":"Inca cola (600ml)","area":"barra","unit":"unidad","min_qty":15,"warn_days":10,
                 "perishable":True,"transformable":False}
         db=Mock()
@@ -15,9 +15,8 @@ class TestUnidadesDeInsumo(TestCase):
         with patch.object(inv,"_next_item_code",return_value="INS0014"):
             self.assertEqual(inv.act(db,ADMIN,"inv.item",values),{"id":14,"code":"INS0014"})
         query,args=db.execute.call_args.args
-        self.assertIn("N''",query)
         self.assertEqual(query.count("?"),len(args))
-        self.assertEqual(args,(14,"INS0014","Inca cola (600ml)","Barra","unidad",15000,10,True,False))
+        self.assertEqual(args,(14,"INS0014","Inca cola (600ml)","","Barra","unidad",15000,10,True,False))
 
         db=Mock()
         db.execute.return_value.fetchone.return_value=None
@@ -26,11 +25,12 @@ class TestUnidadesDeInsumo(TestCase):
         with patch.object(inv,"_item",return_value=legacy):
             inv.act(db,ADMIN,"inv.item",dict(values,id=14,name="Inca cola personal"))
         query,args=db.execute.call_args.args
-        self.assertNotIn("category",query)
-        self.assertEqual(args[:3],("INS0014","Inca cola personal","unidad"))
+        self.assertIn("category=?",query)
+        self.assertEqual(args[:4],("INS0014","Inca cola personal","unidad","Bebidas"))
 
     def test_cambiar_area_reasigna_las_presentaciones_con_stock_compartido(self):
         db=Mock()
+        db.execute.return_value.fetchone.return_value=None
         item={"id":14,"area":"Brasas"}
         with patch.object(inv,"_item",return_value=item),patch.object(inv.porciones,"resolve",return_value=(2,0)):
             result=inv.act(db,ADMIN,"inv.item_area",{"id":14,"area":"Parrillas"})

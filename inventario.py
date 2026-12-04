@@ -189,43 +189,53 @@ def _area(user):
     return user.get("area") or ("Limpieza" if user["role"] == "recepcion" else "")
 
 
-def _item_area(value):
-    area = _text(value, "área", 60)
-    for name in INVENTORY_AREAS:
-        if name.casefold() == area.casefold():
-            return name
+def _known_area(value, db=None):
+    label=value.strip().lower() if isinstance(value,str) else ""
+    standard=next((name for name in INVENTORY_AREAS if name.lower()==label),"")
+    if standard or not label or db is None:
+        return standard
+    row=db.execute("SELECT name FROM inv_custom_areas WHERE LOWER(name)=?",(label,)).fetchone()
+    return row[0] if row else ""
+
+
+def _item_area(value, db=None):
+    area=_known_area(_text(value,"área",60),db)
+    if area:
+        return area
     raise ValueError("Selecciona un área de insumos del catálogo.")
 
 
-def responsible_area(value):
+def responsible_area(value, db=None):
     label = (value or "").strip().casefold()
     if label in LEGACY_RESPONSIBLE_AREAS:
         return LEGACY_RESPONSIBLE_AREAS[label]
-    return next((area for area in INVENTORY_AREAS if area.casefold() == label), "")
+    return _known_area(value,db)
 
 
-def inventory_access_areas(user):
+def inventory_access_areas(user, db=None):
     if user["role"] == "area":
-        section = responsible_area(_area(user))
+        section = responsible_area(_area(user),db)
         return (section,) if section else ()
     assigned = _area(user).casefold()
     if assigned in STAFF_INVENTORY_AREAS:
         return STAFF_INVENTORY_AREAS[assigned]
-    return tuple(area for area in INVENTORY_AREAS if area.casefold() == assigned)
+    section=_known_area(_area(user),db)
+    return (section,) if section else ()
 
 
-def _can_prepare(user):
+def _can_prepare(user, db=None):
     if user["role"] == "area":
-        return responsible_area(_area(user)) in PREPARATION_AREAS
+        area=responsible_area(_area(user),db)
+        return bool(area and area!="Limpieza y Atención")
     return user["role"] == "admin" or (
         user["role"] == "recepcion" and any(
-            area in ("Brasas", "Parrillas", "Orientales") for area in inventory_access_areas(user)
+            area in ("Brasas", "Parrillas", "Orientales") for area in inventory_access_areas(user,db)
         )
     )
 
 
-def _in_area(user, area):
-    if user["role"] != "admin" and area not in inventory_access_areas(user):
+def _in_area(user, area, db=None):
+    if user["role"] != "admin" and area not in inventory_access_areas(user,db):
         raise PermissionError("El insumo pertenece a otra área.")
 
 
@@ -332,7 +342,7 @@ def _classify_chicken_cuts(db,user,lot_id,parts):
         raise ValueError("Selecciona un lote de pollo pendiente de clasificar.")
     item=_item(db,lot["item_id"])
     if user["role"]!="recepcion":
-        _in_area(user,item["area"])
+        _in_area(user,item["area"],db)
     quantities={cut:_scaled(parts.get(cut,0),1,"Cuartos de "+cut,low=0)*1000 for cut in ("pecho","pierna")}
     total=sum(quantities.values())
     if not total:
@@ -351,7 +361,7 @@ def _classify_piece_weight(db,user,p):
     if not lot or lot["piece_milli"] is not None:
         raise ValueError("Selecciona un lote pendiente de clasificar por peso.")
     item=_item(db,lot["item_id"])
-    _in_area(user,item["area"])
+    _in_area(user,item["area"],db)
     weight=recipe_ingredient_quantity(item,{"grams":p.get("grams")})
     count=_scaled(p.get("count"),1,"Número de piezas",high=100000)
     amount=weight*count
@@ -395,12 +405,12 @@ def expire(db):
 
 def stock(db):
     result = []
-    rows = db.execute("""SELECT i.id,i.code,i.name,i.area,i.unit,i.min_qty,i.warn_days,i.perishable,i.transformable,
+    rows = db.execute("""SELECT i.id,i.code,i.name,i.category,i.area,i.unit,i.min_qty,i.warn_days,i.perishable,i.transformable,
                          i.display_unit,i.display_unit_milli,i.default_piece_grams,
                          COALESCE(SUM(l.physical),0) AS physical,COALESCE(SUM(l.reserved),0) AS reserved,
                          COALESCE(SUM(CASE WHEN l.expiry IS NULL OR l.expiry>=? THEN l.physical-l.reserved ELSE 0 END),0) AS available
                          FROM inv_items i LEFT JOIN inv_lots l ON l.item_id=i.id
-                         GROUP BY i.id,i.code,i.name,i.area,i.unit,i.min_qty,i.warn_days,i.perishable,i.transformable,
+                         GROUP BY i.id,i.code,i.name,i.category,i.area,i.unit,i.min_qty,i.warn_days,i.perishable,i.transformable,
                                   i.display_unit,i.display_unit_milli,i.default_piece_grams ORDER BY i.name""",
                       (today(),))
     for row in rows:
@@ -480,10 +490,29 @@ def _set_item_area(db, item, area):
 def _save_item(db, user, p):
     _role(user, "admin")
     name=_text(p.get("name"),"nombre",100)
-    area=_item_area(p.get("area"))
+    area=_item_area(p.get("area"),db)
     unit=_text(p.get("unit"),"unidad",20)
     item=_item(db,p["id"]) if p.get("id") else None
-    min_qty=item_quantity(name,p.get("min_qty",0),"Stock mínimo",unit=unit,minimum=0,item=item,
+    category=p.get("category",dict(item).get("category","") if item else "")
+    category=category.strip() if isinstance(category,str) else category
+    if category!="":
+        category=_text(category,"categoría",120)
+        if "category" in p:
+            category=_record_item_category(db,category)
+    presentation=p.get("presentation")
+    measure=None
+    quantity_item=item
+    if presentation is not None:
+        if not isinstance(presentation,dict):
+            raise ValueError("Revisa la presentación del insumo.")
+        old_size=quantity_measure(item)[1]
+        if presentation.get("expected_unit_milli",old_size)!=old_size:
+            raise ValueError("La unidad del insumo cambió. Actualiza antes de continuar.")
+        display=presentation.get("display_unit","")
+        measure=(None,None) if isinstance(display,str) and not display.strip() else _presentation_measure(
+            name,unit,display,presentation.get("base_per_unit"))
+        quantity_item=dict(display_unit=measure[0],display_unit_milli=measure[1])
+    min_qty=item_quantity(name,p.get("min_qty",0),"Stock mínimo",unit=unit,minimum=0,item=quantity_item,
                           previous=item["min_qty"] if item else None)
     warn_days=_scaled(p.get("warn_days",3),1,"Días de aviso",0,3650)
     perishable=_bool(p.get("perishable"))
@@ -502,8 +531,8 @@ def _save_item(db, user, p):
         if (not item or code!=item["code"]) and db.execute("SELECT 1 FROM inv_items WHERE code=? AND id<>?",(code,item["id"] if item else 0)).fetchone():
             raise ValueError("Ya existe un insumo con ese código.")
     if item:
-        if unit!=item["unit"] and quantity_measure(item)[1]:
-            raise ValueError("Cambia la presentación desde Cambiar unidad.")
+        if unit!=item["unit"] and quantity_measure(item)[1] and measure!=(None,None):
+            raise ValueError("Quita la presentación de trabajo antes de cambiar la unidad de referencia.")
         if unit != item["unit"] and db.execute("""SELECT 1 FROM inv_lots WHERE item_id=?
             UNION SELECT 1 FROM inv_recipes WHERE item_id=?
             UNION SELECT 1 FROM inv_rules WHERE source_id=? OR target_id=?
@@ -511,10 +540,10 @@ def _save_item(db, user, p):
             UNION SELECT 1 FROM g_lines WHERE item_id=?
             UNION SELECT 1 FROM g_receipts WHERE item_id=?
             UNION SELECT 1 FROM g_supplier_prices WHERE item_id=?""",(item["id"],)*9).fetchone():
-            raise ValueError("La unidad de referencia sostiene cantidades o precios registrados. Usa Cambiar unidad para ajustar su presentación.")
+            raise ValueError("La unidad de referencia sostiene cantidades o precios registrados. Ajusta la presentación de trabajo.")
         code=code or item["code"]
-        db.execute("UPDATE inv_items SET code=?,name=?,unit=?,min_qty=?,warn_days=?,perishable=?,transformable=? WHERE id=?",
-                   (code,name,unit,min_qty,warn_days,perishable,transformable,item["id"]))
+        db.execute("UPDATE inv_items SET code=?,name=?,unit=?,category=?,min_qty=?,warn_days=?,perishable=?,transformable=? WHERE id=?",
+                   (code,name,unit,category,min_qty,warn_days,perishable,transformable,item["id"]))
         if perishable!=item["perishable"]:
             base_id,_=porciones.resolve(db,item["id"],0)
             db.execute("""UPDATE inv_items SET perishable=? WHERE id=? OR id IN
@@ -524,9 +553,10 @@ def _save_item(db, user, p):
     else:
         saved_id=db.execute("SELECT COALESCE(MAX(id),0)+1 FROM inv_items").fetchone()[0]
         code=code or _next_item_code(db,saved_id)
-        # La columna histórica de SQL Server sigue siendo obligatoria.
         db.execute("""INSERT INTO inv_items(id,code,name,category,area,unit,min_qty,warn_days,perishable,transformable)
-                      VALUES(?,?,?,N'',?,?,?,?,?,?)""",(saved_id,code,name,area,unit,min_qty,warn_days,perishable,transformable))
+                      VALUES(?,?,?,?,?,?,?,?,?,?)""",(saved_id,code,name,category,area,unit,min_qty,warn_days,perishable,transformable))
+    if measure is not None and quantity_measure(quantity_item)!=quantity_measure(item):
+        db.execute("UPDATE inv_items SET display_unit=?,display_unit_milli=? WHERE id=?",(*measure,saved_id))
     if weighing is not None:
         db.execute("UPDATE inv_items SET default_piece_grams=? WHERE id=?",(grams,saved_id))
     transform_now=_bool(p.get("transform_now",False))
@@ -546,24 +576,52 @@ def _save_item(db, user, p):
 def _change_item_area(db,user,p):
     _role(user,"admin")
     item=_item(db,p.get("id"))
-    area=_item_area(p.get("area"))
+    area=_item_area(p.get("area"),db)
     _set_item_area(db, item, area)
     return {"id":item["id"],"area":area}
+
+
+def _presentation_measure(name,reference,display,base_per_unit):
+    unit=_text(display,"unidad de medida",20)
+    size=_scaled(base_per_unit,1000,"Equivalencia",high=1_000_000_000)
+    if unit.casefold()==reference.casefold() and size!=1000:
+        raise ValueError("Usa un nombre diferente si la nueva unidad tiene otra equivalencia.")
+    canonical_potato=potato_quantity_step(name,reference) and unit.casefold()==reference.casefold()
+    return (None,None) if canonical_potato else (unit,size)
 
 
 def _configure_item_unit(db,user,p):
     _role(user,"admin")
     item=_item(db,p.get("id"))
-    unit=_text(p.get("display_unit"),"unidad de medida",20)
-    size=_scaled(p.get("base_per_unit"),1000,"Equivalencia",high=1_000_000_000)
     if p.get("expected_unit_milli",quantity_measure(item)[1])!=quantity_measure(item)[1]:
         raise ValueError("La unidad del insumo cambió. Actualiza antes de continuar.")
-    if unit.casefold()==item["unit"].casefold() and size!=1000:
-        raise ValueError("Usa un nombre diferente si la nueva unidad tiene otra equivalencia.")
-    canonical_potato=potato_quantity_step(item["name"],item["unit"]) and unit.casefold()==item["unit"].casefold()
-    measure=(None,None) if canonical_potato else (unit,size)
+    measure=_presentation_measure(item["name"],item["unit"],p.get("display_unit"),p.get("base_per_unit"))
     db.execute("UPDATE inv_items SET display_unit=?,display_unit_milli=? WHERE id=?",(*measure,item["id"]))
-    return {"id":item["id"],"unit":unit}
+    return {"id":item["id"],"unit":p["display_unit"].strip()}
+
+
+def _new_area(db,user,p):
+    _role(user,"admin")
+    name=_text(p.get("name"),"área",40)
+    if name.casefold() in LEGACY_RESPONSIBLE_AREAS or responsible_area(name,db):
+        raise ValueError("Ya existe un área con ese nombre.")
+    db.execute("INSERT inv_custom_areas(name) VALUES(?)",(name,))
+    return {"name":name}
+
+
+def _record_item_category(db,name,*,new=False):
+    row=db.execute("SELECT name FROM inv_item_categories WHERE LOWER(name)=LOWER(?)",(name,)).fetchone()
+    if row:
+        if new:
+            raise ValueError("Ya existe una categoría de insumos con ese nombre.")
+        return row[0]
+    db.execute("INSERT inv_item_categories(name) VALUES(?)",(name,))
+    return name
+
+
+def _new_item_category(db,user,p):
+    _role(user,"admin")
+    return {"name":_record_item_category(db,_text(p.get("name"),"categoría",120),new=True)}
 
 
 def _menu_category(db,user,p):
@@ -634,7 +692,7 @@ def _save_product(db, user, p, *, demo=False):
     if not db.execute("SELECT name FROM menu_categories WHERE name=?",(cat,)).fetchone():
         db.execute("INSERT INTO menu_categories(name) VALUES(?)",(cat,))
     price = _scaled(p.get("price"), 100, "Precio", high=100_000_000)
-    area = "Barra" if manual_drink else _prep_area(p.get("prep_area") or _default_prep_area(cat))
+    area = "Barra" if manual_drink else _prep_area(p.get("prep_area") or _default_prep_area(cat),db)
     method = p.get("delivery_method", "auto")
     if method not in ("auto", "preparation", "direct"):
         raise ValueError("Selecciona una forma de entrega válida.")
@@ -732,14 +790,14 @@ def _archive_product(db,user,p):
 
 
 def _transform(db,user,p):
-    if not _can_prepare(user):
+    if not _can_prepare(user,db):
         raise PermissionError("Tu cuenta no tiene permiso de preparación.")
     r=db.execute("SELECT * FROM inv_rules WHERE id=?",(_id(p.get("rule_id")),)).fetchone()
     if r is None:
         raise ValueError("Selecciona una equivalencia de preparación.")
     source,target = _item(db,r["source_id"]),_item(db,r["target_id"])
-    _in_area(user,source["area"])
-    _in_area(user,target["area"])
+    _in_area(user,source["area"],db)
+    _in_area(user,target["area"],db)
     if not source["transformable"]:
         raise ValueError("Este insumo ya no está habilitado para transformación.")
     times = _scaled(p.get("qty"),1,"Número de preparaciones",high=10000)
@@ -781,15 +839,16 @@ def _default_prep_area(category):
     return "Orientales"
 
 
-def _prep_area(value):
-    if value not in PREPARATION_AREAS:
-        raise ValueError("Selecciona Brasas, Parrillas, Barra u Orientales para este producto.")
-    return value
+def _prep_area(value, db=None):
+    area=_known_area(value,db)
+    if area and area!="Limpieza y Atención":
+        return area
+    raise ValueError("Selecciona un área de preparación para este producto.")
 
 
-def _may_work(user, area):
+def _may_work(user, area, db=None):
     return user["role"] == "admin" or (
-        user["role"] == "area" and area in PREPARATION_AREAS and responsible_area(_area(user)) == area
+        user["role"] == "area" and bool(area) and area!="Limpieza y Atención" and responsible_area(_area(user),db)==area
     )
 
 
@@ -1445,7 +1504,7 @@ def _dispatch_details(db,user,order,details):
             continue
         db.execute("""UPDATE inv_details SET sent_product=product_id,sent_qty=qty,area=?,status='En cola',
                    sent_at=?,started_at=NULL,ready_at=NULL,revision=revision+1 WHERE order_id=? AND detail_no=?""",
-                   (_prep_area(d["prep_area"]),at,order,d["detail_no"]))
+                   (_prep_area(d["prep_area"],db),at,order,d["detail_no"]))
         sent+=1
     if sent:
         _event(db,user,order,"Enviado a preparación",f"{sent} productos")
@@ -1513,7 +1572,7 @@ def _advance_preparation(db,user,p):
                        AND p.direct_delivery=0""",(o["id"],number,pid)).fetchone()
     if not task:
         raise ValueError("El producto no fue enviado a preparación.")
-    if not _may_work(user,task["area"]):
+    if not _may_work(user,task["area"],db):
         raise PermissionError("No puedes consultar ni entregar pedidos de otra área.")
     if task["revision"]!=p.get("revision"):
         raise ValueError("Este envío cambió. Actualiza la cola antes de continuar.")
@@ -1650,8 +1709,8 @@ def _preparation(db,user):
             WHERE o.status='Reservado' AND d.status<>'Cancelado' AND d.sent_at IS NOT NULL"""
     params=[]
     if user["role"]=="area":
-        section=responsible_area(_area(user))
-        if section not in PREPARATION_AREAS:
+        section=responsible_area(_area(user),db)
+        if not section or section=="Limpieza y Atención":
             return []
         query+=" AND d.area=?"
         params.append(section)
@@ -1676,7 +1735,7 @@ def _history(db,user,p,recent=False):
     area=p.get("area")
     restricted=user["role"] not in ("admin","caja","recepcion")
     if restricted:
-        history_areas={name.casefold() for name in inventory_access_areas(user)}
+        history_areas={name.casefold() for name in inventory_access_areas(user,db)}
         if area and area.casefold() not in history_areas:
             raise PermissionError("El insumo pertenece a otra área.")
         area_keys=sorted(history_areas) if not area else [area.casefold()]
@@ -1896,11 +1955,12 @@ def state(db,user,day):
     all_items=stock(db)
     balances={i["id"]:int(Decimal(str(i["available"]))*1000) for i in all_items}
     wide=user["role"] in ("admin","caja","recepcion")
-    assigned_areas=inventory_access_areas(user)
+    assigned_areas=inventory_access_areas(user,db)
+    custom_areas=tuple(r[0] for r in db.execute("SELECT name FROM inv_custom_areas ORDER BY name"))
     items=all_items if wide else [i for i in all_items if i["area"] in assigned_areas]
     allowed={i["id"] for i in items}
     can_order=user["role"] in ("admin","caja","atencion")
-    can_prepare = _can_prepare(user)
+    can_prepare = _can_prepare(user,db)
     recipe_items = allowed
     if user["role"] == "recepcion" and can_prepare:
         recipe_items = {i["id"] for i in items if i["area"] in assigned_areas}
@@ -1926,14 +1986,16 @@ def state(db,user,day):
             classified=int(sum(chicken["chicken_parts"].values()))
             p["available"]=min(p["available"],classified//int(chicken["qty"]))
     result={"items":items,"lots":[r for r in batches(db) if r["item_id"] in allowed],
-            "areas":INVENTORY_AREAS if wide else assigned_areas,
-            "preparation_areas":PREPARATION_AREAS,
+            "areas":INVENTORY_AREAS+custom_areas if wide else assigned_areas,
+            "preparation_areas":PREPARATION_AREAS+custom_areas,
             "inventory_access_areas":assigned_areas,
             "products":products,
             "orders":_orders(db,user,balances,all_items),"preparation":_preparation(db,user),"rules":rules,"can_prepare":can_prepare,
             "movements":_history(db,user,{},recent=True)}
     if user["role"]=="admin":
-        result["staff_areas"]=STAFF_AREAS
+        result["staff_areas"]=STAFF_AREAS+custom_areas
+        result["item_categories"]=[r[0] for r in db.execute("""SELECT name FROM inv_item_categories
+                                   UNION SELECT category FROM inv_items WHERE category<>N'' ORDER BY 1""")]
         result["portion_groups"]=[dict(r) for r in db.execute("SELECT * FROM inv_portion_groups")]
         result["next_item_code"]=_next_item_code(db,1+max((i["id"] for i in all_items),default=0))
     if user["role"]=="area":
@@ -2105,6 +2167,7 @@ def act(db,user,action,payload):
         raise ValueError("Los datos de la operación son inválidos.")
     routes={"inv.portions":porciones.setup,"pedidos.void_sale":_void_sale,"pedidos.undo_request":_undo_request,"inv.menu_category":_menu_category,"pedidos.request_refund":_request_refund,"pedidos.resolve_refund":_resolve_refund,
             "inv.item":_save_item,"inv.item_area":_change_item_area,"inv.item_category":_change_item_area,
+            "inv.area_create":_new_area,"inv.item_category_create":_new_item_category,
             "inv.item_unit":_configure_item_unit,
             "inv.product":_save_product,"inv.rule":_rule,"inv.transform":_transform,"inv.split_chicken_lot":_split_chicken_lot,
             "inv.classify_piece_weight":_classify_piece_weight,"inv.receive_chicken_cuts":_receive_chicken_cuts,
@@ -2119,7 +2182,7 @@ def act(db,user,action,payload):
     if action=="inv.use":
         _role(user,"admin","area","recepcion","atencion")
         item=_item(db,payload.get("item_id"))
-        _in_area(user,item["area"])
+        _in_area(user,item["area"],db)
         manual_bar=item["area"]=="Barra" and _manual_bar_item(db,item["id"])
         if manual_bar:
             _role(user,"admin","area")

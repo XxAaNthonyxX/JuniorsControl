@@ -13,7 +13,7 @@ def cut_quantities(cut, amount):
 def sync_cuts(db, product_id):
     product=db.execute("""SELECT p.*,r.amount FROM inv_products p
                           JOIN inv_recipes r ON r.product_id=p.id JOIN inv_portion_groups g ON g.base_id=r.item_id
-                          WHERE p.id=? AND p.parent_product_id IS NULL AND p.prep_area=N'Brasas'
+                          WHERE p.id=? AND p.parent_product_id IS NULL
                             AND r.amount IN (1000,2000)""",(product_id,)).fetchone()
     if not product:
         if db.execute("SELECT 1 FROM inv_products WHERE parent_product_id=?",(product_id,)).fetchone():
@@ -27,13 +27,13 @@ def sync_cuts(db, product_id):
         name=f"{product['name']} · {CUT_LABELS[cut]}"
         if cut in existing:
             variant=existing[cut]
-            db.execute("UPDATE inv_products SET name=?,category=?,price=? WHERE id=?",
-                       (name,product["category"],product["price"],variant))
+            db.execute("UPDATE inv_products SET name=?,category=?,price=?,prep_area=?,direct_delivery=? WHERE id=?",
+                       (name,product["category"],product["price"],product["prep_area"],product["direct_delivery"],variant))
             db.execute("DELETE FROM inv_recipes WHERE product_id=?", (variant,))
         else:
-            variant=db.execute("""INSERT inv_products(name,category,price,prep_area,parent_product_id,chicken_cut)
-                              OUTPUT INSERTED.id VALUES(?,?,?,?,?,?)""",
-                              (name,product["category"],product["price"],product["prep_area"],product_id,cut)).lastrowid
+            variant=db.execute("""INSERT inv_products(name,category,price,prep_area,direct_delivery,parent_product_id,chicken_cut)
+                                  OUTPUT INSERTED.id VALUES(?,?,?,?,?,?,?)""",
+                               (name,product["category"],product["price"],product["prep_area"],product["direct_delivery"],product_id,cut)).lastrowid
         db.execute("INSERT inv_recipes(product_id,item_id,amount,piece_milli) SELECT ?,item_id,amount,piece_milli FROM inv_recipes WHERE product_id=?",
                    (variant,product_id))
 

@@ -62,9 +62,9 @@ def _require(user, *roles):
         raise PermissionError("Tu rol no permite realizar esta operación.")
 
 
-def _accessible(user, area):
+def _accessible(user, area, db=None):
     if user["role"] in ("area","atencion"):
-        return area in inv.inventory_access_areas(user)
+        return area in inv.inventory_access_areas(user,db)
     return True
 
 
@@ -301,6 +301,12 @@ def _upsert_supplier_contact(db, supplier, phone):
         db.execute("INSERT INTO g_supplier_contacts(supplier,whatsapp) VALUES(?,?)", (supplier, phone))
 
 
+def _supplier_area_json(areas):
+    names=set(areas)
+    return json.dumps([area for area in inv.INVENTORY_AREAS if area in names]+
+                      sorted(names.difference(inv.INVENTORY_AREAS)),ensure_ascii=False)
+
+
 def _save_supplier(db, user, p):
     _require(user, "admin")
     supplier = _text(p.get("supplier"), "proveedor", 100)
@@ -308,9 +314,9 @@ def _save_supplier(db, user, p):
     from acceso import _email
     email = _email({"email":p["account_email"]}) if p.get("account_email") else None
     areas = p.get("areas", [])
-    if not isinstance(areas,list) or any(area not in inv.INVENTORY_AREAS for area in areas):
+    if not isinstance(areas,list):
         raise ValueError("Selecciona áreas válidas para el proveedor.")
-    encoded = json.dumps([area for area in inv.INVENTORY_AREAS if area in areas],ensure_ascii=False)
+    encoded = _supplier_area_json(inv._item_area(area,db) for area in areas)
     original = p.get("original")
     previous = _text(original,"proveedor original",100) if original is not None else ""
     duplicate = db.execute("SELECT supplier FROM g_supplier_contacts WHERE LOWER(supplier)=LOWER(?)",(supplier,)).fetchone()
@@ -387,7 +393,7 @@ def _register_supplier_items(db,user,p):
                    ((catalog_id,item_id,price,at) for item_id,price in checked.items()))
     if not areas:
         db.execute("UPDATE g_supplier_contacts SET areas=? WHERE catalog_id=?",
-                   (json.dumps([area for area in inv.INVENTORY_AREAS if area in initial_areas],ensure_ascii=False),catalog_id))
+                   (_supplier_area_json(initial_areas),catalog_id))
     return catalog_id
 
 
@@ -438,7 +444,7 @@ def reserve_pending_wastes(db):
 def _waste(db, user, p):
     _require(user, *WASTE_ROLES)
     item = _item(db, p.get("item_id"))
-    if not _accessible(user, item["area"]):
+    if not _accessible(user, item["area"],db):
         raise PermissionError("El insumo pertenece a otra área.")
     if p.get("lot_id") in (None,""):
         raise ValueError("Selecciona el lote afectado.")
@@ -1416,7 +1422,7 @@ def state(db, user):
                       LEFT JOIN g_purchases p ON p.id=COALESCE(line.purchase_id,r.replacement_purchase_id)
                       WHERE r.lot_id=COALESCE(l.source_lot_id,l.id) ORDER BY r.id DESC) original
                   ORDER BY CASE WHEN w.status='Pendiente' THEN 0 ELSE 1 END,w.id DESC"""):
-            if _accessible(user,r["area"]):
+            if _accessible(user,r["area"],db):
                 waste = _with_code(r,"ME")
                 if waste.get("piece_milli"):
                     waste.update(display_unit=waste["display_unit"] or "piezas",display_unit_milli=waste["piece_milli"])
@@ -1427,7 +1433,7 @@ def state(db, user):
                 result["wastes"].append(waste)
     for r in db.execute("""SELECT a.id,a.kind,a.item_id,i.name item_name,i.area,a.message,a.created,a.closed
             FROM g_alerts a JOIN inv_items i ON i.id=a.item_id ORDER BY CASE WHEN a.closed IS NULL THEN 0 ELSE 1 END,a.id DESC"""):
-        if _accessible(user,r["area"]):
+        if _accessible(user,r["area"],db):
             result["alerts"].append(_with_code(r,"AL"))
     if user["role"] not in PURCHASE_ROLES:
         return result

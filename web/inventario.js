@@ -1,6 +1,6 @@
 /* Existencias y movimientos comparten los controles de formularios de la aplicación. */
 (() => {
-  let tab = 'stock', detail = null, selectedItem = '', area = '';
+  let tab = 'stock', detail = null, selectedItem = '', area = '', category = '';
   let moves = null, historyFilter = {}, owner = null;
   const isAdmin = () => S.user.role === 'admin';
   const itemById = id => S.items.find(item => Number(item.id) === Number(id));
@@ -12,13 +12,15 @@
   const stockQuantity=(item,value)=>formatStockQuantity(item.name,item.unit,value,item);
   const quantityLabel=(field,label)=>{field.closest('label').querySelector('span').textContent=label;};
   const canUseManualBarStock=()=>isAdmin()||S.user.role==='area'&&S.inventory_access_areas.includes('Barra');
+  const inventoryCategories=()=>S.item_categories??
+    [...new Set(S.items.map(i=>i.category).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'es'));
 
   function resetForUser() {
     const access = JSON.stringify([S.user.id, S.user.role, S.user.area]);
     if (owner === access) return;
     owner = access;
     tab = 'stock'; detail = null; moves = null; historyFilter = {};
-    selectedItem = ''; area = '';
+    selectedItem = ''; area = ''; category = '';
   }
   function showTab(next) {
     tab = next; detail = null; refreshPanel();
@@ -46,10 +48,19 @@
     const ruleTarget=itemById(rule?.target_id);
     const targets=itemOptions(S.items.filter(item=>Number(item.id)!==Number(i.id)));
     const cuts=(i.base_id?itemById(i.base_id):i)?.chicken_parts;
+    const withPresentation=values=>{
+      const size=Math.round(Number(values.base_per_unit)*1000);
+      const name=values.display_unit.trim();
+      const usePresentation=name&&size>0&&!(potatoStep(values.name,values.unit)&&name.toLowerCase()===values.unit.trim().toLowerCase());
+      return {...i,name:values.name,unit:values.unit,display_unit:usePresentation?name:null,display_unit_milli:usePresentation?size:null};
+    };
     const fields = input('code','Código del insumo','text',suggested||'','maxlength="32"') +
       input('name','Nombre del insumo','text',i.name || '','required maxlength="100"') +
-      input('unit',i.id?'Unidad de referencia':'Unidad de medida','text',i.unit || '','required maxlength="20" placeholder="kg, L, und…"') +
-      (i.id?button('Cambiar unidad de trabajo',()=>formItemUnit(i),'secondary'):'') +
+      select('category','Categoría',[['','Sin categoría'],...asOptions(inventoryCategories())],i.category||'') +
+      itemAreaField(i.area) + sharedAreaNotice(i) +
+      input('unit','Unidad de referencia','text',i.unit || '','required maxlength="20" placeholder="kg, L, und…"') +
+      input('display_unit','Presentación de trabajo (opcional)','text',i.display_unit||'','maxlength="20" placeholder="Botella, filete, porción…"') +
+      input('base_per_unit','Cantidad por presentación','number',i.display_unit_milli?i.display_unit_milli/1000:'','min="0.001" max="1000000" step="0.001"') +
       (cuts?`<div class="field"><span>Subdivisión de pollo cocido</span>
         <small class="sub">Pecho ${fmt(cuts.pecho)} · Pierna ${fmt(cuts.pierna)} cuartos disponibles</small>
         ${button('Ver y separar cortes por lote',()=>{document.querySelector('#dialog').close();openItem(i)},'secondary')}
@@ -57,7 +68,6 @@
       select('weighing','Registro de peso',[['unweighed','Sin pesar'],['weighed','Con peso']],i.default_piece_grams?'weighed':'unweighed') +
       '<div data-item-weight hidden>' + input('default_piece_grams','Peso habitual por unidad (g)','number',i.default_piece_grams??'',
         'min="1" max="1000000" step="1"') + '<small class="sub">Es una referencia. Puedes indicar otro peso al comprar o clasificar las piezas del lote.</small></div>' +
-      itemAreaField(i.area) + sharedAreaNotice(i) +
       input('min_qty','Cantidad mínima','number',stockInputValue(i.name,i.unit,i.min_qty ?? 0,i),'required min="0"') +
       input('warn_days','Avisar días antes de vencer','number',i.warn_days ?? 3,'required min="0" max="3650" step="1"') +
       select('perishable','¿Requiere vencimiento?',yesNo,Number(i.perishable ?? 1)) +
@@ -74,18 +84,38 @@
     const dialog=modal(i.id ? `Editar ${i.code}` : 'Nuevo insumo',fields,
       async values=>{
         if(i.id)values.id=i.id;
-        values.min_qty=stockQuantityPayload(values.name,values.unit,values.min_qty,{...i,unit:values.unit},i.min_qty);
+        const source=withPresentation(values);
+        const {display_unit,base_per_unit}=values;
+        values.presentation={display_unit,base_per_unit,expected_unit_milli:i.display_unit_milli||0};
+        values.min_qty=stockQuantityPayload(values.name,values.unit,values.min_qty,source,i.min_qty);
         if(values.target_id){
           const target=itemById(values.target_id);
-          values.source_qty=stockQuantityPayload(values.name,values.unit,values.source_qty,{...i,unit:values.unit},Number(values.target_id)===rule?.target_id?rule.source_qty:null);
+          values.source_qty=stockQuantityPayload(values.name,values.unit,values.source_qty,source,Number(values.target_id)===rule?.target_id?rule.source_qty:null);
           values.target_qty=stockQuantityPayload(target.name,target.unit,values.target_qty,target,Number(values.target_id)===rule?.target_id?rule.target_qty:null);
         }
         const saved=await run('inv.item',values,'');
         toast(saved.transformed?'Transformación registrada · materia prima descontada y producto resultante ingresado':'Insumo guardado · '+saved.code);
       });
     const form=dialog.querySelector('form');
+    let previousSource=i;
     const update=()=>{
       const values=Object.fromEntries(new FormData(form));
+      const equivalence=form.elements.namedItem('base_per_unit');
+      const hasPresentation=!!values.display_unit.trim();
+      equivalence.disabled=!hasPresentation;
+      equivalence.required=hasPresentation;
+      equivalence.closest('label').style.display=hasPresentation?'':'none';
+      quantityLabel(equivalence,values.unit?`Cantidad por presentación (${values.unit})`:'Cantidad por presentación');
+      const source=withPresentation({...values,base_per_unit:equivalence.value});
+      const sourceMeasure=stockMeasure(source.name,source.unit,source);
+      const previousMeasure=stockMeasure(previousSource.name,previousSource.unit,previousSource);
+      if(source.unit===previousSource.unit&&sourceMeasure.factor!==previousMeasure.factor){
+        for(const name of ['min_qty','source_qty']){
+          const field=form.elements.namedItem(name);
+          if(field.value!=='')field.value=Number((Number(field.value)*sourceMeasure.factor/previousMeasure.factor).toFixed(9));
+        }
+      }
+      previousSource=source;
       const weighed=values.weighing==='weighed';
       const weight=form.elements.namedItem('default_piece_grams');
       form.querySelector('[data-item-weight]').hidden=!weighed;
@@ -100,8 +130,7 @@
       form.querySelector('button.primary').textContent=execute?'Guardar y transformar':'Guardar';
       const target=enabled?itemById(form.elements.namedItem('target_id').value):null;
       const sameTarget=target?.id===rule?.target_id&&!!rule;
-      const source={...i,unit:values.unit};
-      const sourceUnit=stockMeasure(values.name,values.unit,i).unit;
+      const sourceUnit=sourceMeasure.unit;
       const targetUnit=stockMeasure(target?.name,target?.unit,target).unit;
       for(const [field,label,name,unit,previous,record] of [
         ['min_qty','Cantidad mínima',values.name,values.unit,i.min_qty,source],
@@ -127,15 +156,13 @@
     modal(`Cambiar área · ${i.code} · ${i.name}`,itemAreaField(i.area)+sharedAreaNotice(i),values=>
       run('inv.item_area',{id:i.id,area:values.area},'Área actualizada'));
   }
-  function formItemUnit(i) {
-    const measure=stockMeasure(i.name,i.unit,i);
-    const grams=recipeGramFactor(i);
-    const fields=input('display_unit','Nombre de la nueva unidad','text',measure.unit,'required maxlength="20"')+
-      input('base_per_unit',grams?'Peso de cada unidad (g)':`Cantidad de ${i.unit} por cada unidad nueva`,'number',grams?Math.round(grams/measure.factor):1/measure.factor,
-        grams?'required min="1" step="1"':'required min="0.001" step="0.001" max="1000000"');
-    modal(`Cambiar unidad · ${i.code} · ${i.name}`,fields,values=>
-      run('inv.item_unit',{...values,base_per_unit:grams?Number(values.base_per_unit)/grams:values.base_per_unit,
-        id:i.id,expected_unit_milli:i.display_unit_milli||0},'Unidad actualizada'));
+  function newArea() {
+    modal('Nueva área',input('name','Nombre del área','text','','required maxlength="40"'),
+      v=>run('inv.area_create',v,'Área creada'));
+  }
+  function newItemCategory() {
+    modal('Nueva categoría de insumos',input('name','Nombre de la categoría','text','','required maxlength="120"'),
+      v=>run('inv.item_category_create',v,'Categoría de insumos creada'));
   }
   function formUse(i) {
     const step=itemQuantityStep(i.name,i);
@@ -196,27 +223,30 @@
       table(['Lote',...(parts?['Corte']:[]),'Vencimiento','Reservado','Disponible',...(weight?['Piezas por peso']:[]),...(canWeigh?['Clasificar']:[]),...(canSplit?['Acción']:[])],lotRows,'Este insumo aún no tiene lotes con existencias.'),actions);
   }
   function stockTable() {
-    const rows = S.items.filter(i=>(!area || i.area===area) &&
+    const rows = S.items.filter(i=>(!area || i.area===area) && (!category || i.category===category) &&
       (!selectedItem || String(i.id)===selectedItem)).map(i=>[
         h(i.code),`${i.chicken_parts||i.base_id||i.manual_bar_stock?button(i.name,()=>openItem(i),'link'):`<strong>${h(i.name)}</strong>`}${i.base_id?`<small class="sub">${i.factor} cuartos por unidad<br>Stock compartido con ${h(i.base_code)} · ${fmt(i.available_portions)} cuartos disponibles</small>`:""}${i.manual_bar_stock?'<small class="sub">Tragos · Stock manual</small>':''}`,
-        h(i.area),h(i.base_id?formatStockQuantity('Pollo cocido','cuartos',i.reserved*i.factor):stockQuantity(i,i.reserved)),
+        h(i.category||'—'),h(i.area),h(i.base_id?formatStockQuantity('Pollo cocido','cuartos',i.reserved*i.factor):stockQuantity(i,i.reserved)),
         `<strong>${h(i.piece_stock?`${fmt(i.available*recipeGramFactor(i))} g`:stockQuantity(i,i.available))}</strong>${i.piece_stock?Object.entries(i.piece_stock).map(([size,count])=>`<small class="sub">${fmt(count)} piezas de ${fmt(Number(size)*recipeGramFactor(i)/1000)} g</small>`).join(''):''}`,
         badge(stockUsableValue(i.name,i.unit,i.available,i)===0 ? 'Agotado' : i.available<=i.min_qty ? 'Stock bajo' : 'Disponible'),
-        (isAdmin()?button('Editar',()=>formItem(i),'secondary')+(i.manual_bar_stock?'':button('Cambiar área',()=>formItemArea(i),'secondary'))+
-          button('Cambiar unidad',()=>formItemUnit(i),'secondary'):'')+button('Ver lotes',()=>openItem(i))+
+        (isAdmin()?button('Editar',()=>formItem(i),'secondary')+(i.manual_bar_stock?'':button('Cambiar área',()=>formItemArea(i),'secondary')):'')+button('Ver lotes',()=>openItem(i))+
           (i.manual_bar_stock&&i.available>0&&canUseManualBarStock()?button('Descontar stock',()=>formUse(i),'secondary'):'')
       ]);
-    return table(['Código','Insumo','Área','Reservado','Disponible','Estado','Acciones'],rows,'No hay insumos que coincidan con los filtros.');
+    return table(['Código','Insumo','Categoría','Área','Reservado','Disponible','Estado','Acciones'],rows,'No hay insumos que coincidan con los filtros.');
   }
   function stockPanel() {
     if(!S.areas.includes(area))area='';
+    const categories=inventoryCategories();
+    if(!categories.includes(category))category='';
     const filter = `<div class="actions" style="flex-wrap:wrap;margin-bottom:16px">
       <label class="field">Buscar insumo<select id="inv-search">${option('','Todos los insumos',selectedItem)}${S.items.map(i=>option(i.id,`${i.code} · ${i.name}`,selectedItem)).join('')}</select></label>
       <label class="field">Área<select id="inv-area">${option('','Todas las áreas',area)}${S.areas.map(v=>option(v,v,area)).join('')}</select></label>
+      <label class="field">Categoría<select id="inv-category">${option('','Todas las categorías',category)}${categories.map(v=>option(v,v,category)).join('')}</select></label>
       </div>`;
     const selected = detail != null && itemById(detail);
     const metrics = `<div class="metrics">${metric(S.items.length,'Insumos en catálogo')}${metric(S.items.filter(i=>i.available<=i.min_qty).length,'En mínimo o agotados')}${metric(S.lots.length,'Lotes con existencias')}</div>`;
-    return metrics + panel('Existencias por insumo',filter+'<div id="inv-results">'+stockTable()+'</div>',isAdmin() ? button('Nuevo insumo',()=>formItem(),'primary') : '') +
+    const tools=isAdmin()?`<div class="actions">${button('Nueva área',newArea,'secondary')}${button('Nueva categoría',newItemCategory,'secondary')}${button('Nuevo insumo',()=>formItem(),'primary')}</div>`:'';
+    return metrics + panel('Existencias por insumo',filter+'<div id="inv-results">'+stockTable()+'</div>',tools) +
       (selected ? '<div id="inventory-detail">'+lotsPanel(selected)+'</div>' : '');
   }
 
@@ -336,7 +366,8 @@
         ()=>run('inv.archive_product',{id:p.id},'Producto eliminado de la carta'),'Eliminar producto'),'danger'))
     ]);
     const create=S.items.length ? button('Nuevo producto',()=>formProduct(),'primary') : button('Registrar primer insumo',()=>formItem(),'primary');
-    return panel('Carta y recetas',table(['Producto','Sección','Área','Precio','Receta por unidad','Porciones posibles','Acción'],rows,'La carta está vacía. Registra insumos para crear una receta.'),create);
+    return panel('Carta y recetas',table(['Producto','Categoría','Área','Precio','Receta por unidad','Porciones posibles','Acción'],rows,'La carta está vacía. Registra insumos para crear una receta.'),
+      `<div class="actions">${button('Nueva área',newArea,'secondary')}${create}</div>`);
   }
   function categoryForm(previous){
     modal(previous?"Renombrar categoría":"Nueva categoría",input("name","Nombre","text",previous||"","required maxlength=120"),
@@ -454,9 +485,10 @@
     if(e.target.closest('[data-recipe-remove]')) e.target.closest('[data-recipe-line]')?.remove();
   });
   document.addEventListener('change',e=>{
-    if(!['inv-search','inv-area'].includes(e.target.id)) return;
+    if(!['inv-search','inv-area','inv-category'].includes(e.target.id)) return;
     if(e.target.id==='inv-search') selectedItem=e.target.value;
-    else area=e.target.value;
+    else if(e.target.id==='inv-area') area=e.target.value;
+    else category=e.target.value;
     document.getElementById('inv-results').innerHTML=stockTable();
     prune();
   });

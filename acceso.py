@@ -10,11 +10,14 @@ import re
 import secrets
 import smtplib
 import ssl
+from string import punctuation
 import threading
 import time
 
+from inventario import ATTENTION_AREA, responsible_area
 
-ROLES = {"admin", "atencion", "caja", "area", "recepcion"}
+
+ROLES = {"admin", "atencion", "caja", "area", "recepcion", "proveedor"}
 ACTIONS = {"bootstrap_code", "bootstrap", "register", "login", "logout", "invite", "smtp_save", "user_update", "user_delete", "reset_request", "reset_password"}
 PUBLIC_FIELDS = "id,name,email,username,role,area"
 SESSION_LIFETIME = 12 * 60 * 60
@@ -56,7 +59,7 @@ def _email(payload):
     return value
 
 
-def _role_area(payload):
+def _role_area(payload, db=None):
     role = payload.get("role")
     if not isinstance(role, str) or role not in ROLES:
         raise ValueError("Selecciona un rol válido.")
@@ -64,8 +67,16 @@ def _role_area(payload):
     if not isinstance(area, str) or len(area.strip()) > 80:
         raise ValueError("El área debe tener un máximo de 80 caracteres.")
     area = area.strip()
-    if role == "area" and not area:
-        raise ValueError("Selecciona el área a la que pertenece esta cuenta.")
+    if role == "proveedor":
+        area = ""
+    elif role == "atencion":
+        area = ATTENTION_AREA
+    elif role == "area":
+        area = responsible_area(area,db)
+        if not area:
+            raise ValueError("Selecciona el área a la que pertenece esta cuenta.")
+    elif area.casefold() == "horno":
+        area = "Brasas"
     return role, area
 
 
@@ -101,6 +112,8 @@ def _credentials(payload):
     password = payload.get("password")
     if not isinstance(password, str) or not 10 <= len(password) <= 128 or not password.strip():
         raise ValueError("Usa una contraseña de entre 10 y 128 caracteres.")
+    if not re.search(r"[0-9]", password) or not any(char in punctuation for char in password):
+        raise ValueError("La contraseña debe incluir al menos un número y un carácter especial, como !, @ o #.")
     salt = secrets.token_bytes(16)
     return salt, _password_digest(password, salt, ROUNDS), ROUNDS
 
@@ -181,20 +194,12 @@ def _smtp_save(db, payload):
     return {"message": "Configuración de Gmail guardada."}
 
 
-def _send_code(sender, protected, recipient, code, *, recovery=False, activation_url=None):
+def _send_email(sender, protected, recipient, subject, body):
     password = _windows_secret(protected, protect=False).decode("ascii")
     message = EmailMessage()
-    message["Subject"] = "Recuperar contraseña de JuniorsControl" if recovery else "Tu código de verificación de JuniorsControl"
+    message["Subject"] = subject
     message["From"] = sender
     message["To"] = recipient
-    if recovery:
-        body = f"Tu código para cambiar la contraseña es {code}. Vence en 15 minutos. Si no lo solicitaste, puedes ignorar este correo."
-    else:
-        body = f"Tu código de registro es {code}. Es válido durante 24 horas."
-        if activation_url:
-            body += f"\n\nDesde la red del local, abre este enlace para activar tu cuenta:\n{activation_url}"
-        else:
-            body += "\n\nIntroduce el código en la pantalla de creación de tu cuenta."
     message.set_content(body)
     try:
         with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=12, context=ssl.create_default_context()) as smtp:
@@ -202,10 +207,24 @@ def _send_code(sender, protected, recipient, code, *, recovery=False, activation
             smtp.send_message(message)
     except smtplib.SMTPAuthenticationError:
         raise ValueError("Gmail rechazó las credenciales. Revisa la dirección y la contraseña de aplicación, "
-                         "guarda los cambios y reenvía la invitación.") from None
+                         "guarda los cambios y vuelve a intentar el envío.") from None
     except (smtplib.SMTPException, OSError):
         raise ValueError("Gmail no confirmó el envío. Revisa la conexión, el remitente y el destinatario, "
-                         "y vuelve a enviar la invitación.") from None
+                         "y vuelve a intentar el envío.") from None
+
+
+def _send_code(sender, protected, recipient, code, *, recovery=False, activation_url=None):
+    if recovery:
+        subject = "Recuperar contraseña de JuniorsControl"
+        body = f"Tu código para cambiar la contraseña es {code}. Vence en 15 minutos. Si no lo solicitaste, puedes ignorar este correo."
+    else:
+        subject = "Tu código de verificación de JuniorsControl"
+        body = f"Tu código de registro es {code}. Es válido durante 24 horas."
+        if activation_url:
+            body += f"\n\nConéctate a la red indicada por Administración y abre este enlace para activar tu cuenta:\n{activation_url}"
+        else:
+            body += "\n\nIntroduce el código en la pantalla de creación de tu cuenta."
+    _send_email(sender, protected, recipient, subject, body)
 
 
 class InvalidCode(ValueError):
@@ -272,12 +291,21 @@ def _reset_password(db, payload):
 
 def _invite(db, payload):
     email = _email(payload)
-    role, area = _role_area(payload)
-    if db.execute("SELECT 1 FROM users WHERE email=?", (email,)).fetchone():
-        raise ValueError("Ya existe una cuenta con este correo.")
+    account = db.execute("SELECT active FROM users WHERE email=? AND deleted=0", (email,)).fetchone()
+    if account and not account["active"]:
+        raise ValueError("Activa la cuenta desde Equipo antes de reenviar el enlace.")
     smtp = db.execute("SELECT email,protected FROM auth_smtp WHERE id=1").fetchone()
     if not smtp:
         raise ValueError("Configura primero el remitente de Gmail.")
+    if account:
+        login_url = payload.get("_login_url")
+        if not login_url:
+            raise ValueError("Abre Equipo y correo en JuniorsControl para reenviar el enlace.")
+        body = (f"Entra a JuniorsControl con el correo {email} y tu contraseña habitual:\n{login_url}\n\n"
+                "Si olvidaste tu contraseña, selecciona «Recuperar contraseña» al iniciar sesión.")
+        return {"message": "Enlace de acceso reenviado.",
+                "_send_invite": lambda: _send_email(smtp["email"], smtp["protected"], email, "Tu acceso a JuniorsControl", body)}
+    role, area = _role_area(payload,db)
     code = _new_code()
     db.execute("DELETE FROM auth_invites WHERE email=?", (email,))
     db.execute("INSERT INTO auth_invites(email,role,area,digest,expires_at) VALUES(?,?,?,?,?)",
@@ -328,7 +356,7 @@ def _delete_user(db, user, payload):
 
 def _update_user(db, user, payload):
     user_id = _target_user(db, payload)["id"]
-    role, area = _role_area(payload)
+    role, area = _role_area(payload,db)
     active = payload.get("active")
     if active not in (True, False, "0", "1"):
         raise ValueError("Selecciona el estado de la cuenta.")

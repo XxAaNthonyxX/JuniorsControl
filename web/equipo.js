@@ -4,15 +4,36 @@
     ["caja", "Caja"],
     ["area", "Responsable de área"],
     ["recepcion", "Recepción"],
+    ["proveedor", "Proveedor"],
     ["admin", "Administración"],
   ];
   const roleNames = Object.fromEntries(roles);
 
   function assignmentFields(record = {}) {
-    const areas = [...new Set([...(S.areas || []), record.area].filter(Boolean))];
     return select("role", "Rol", roles, record.role || "atencion")
-      + select("area", "Área asignada", [["", "Sin asignar"], ...areas.map(area => [area, area])], record.area || "")
-      + '<p class="muted full">Asigna un área a cada responsable. Para el hornero, elige Recepción y su área de Cocina, Parrilla u Horno. Podrá validar entregas y registrar preparaciones de su área. Para el personal de limpieza, elige Recepción y Limpieza.</p>';
+      + select("area", "Área asignada", [])
+      + '<p data-area-help class="muted full"></p>';
+  }
+
+  function configureAssignment(dialog, record) {
+    const form = dialog.querySelector("form");
+    const role = form.elements.namedItem("role");
+    const area = form.elements.namedItem("area");
+    const help = form.querySelector("[data-area-help]");
+    const update = selected => {
+      const responsible = role.value === "area";
+      const attendant = role.value === "atencion";
+      const areas = attendant ? ["Atención"] : (responsible ? S.areas : S.staff_areas) || [];
+      area.required = responsible;
+      area.disabled = attendant;
+      area.replaceChildren(new Option(responsible ? "Selecciona un área" : "Sin asignar", ""),
+        ...areas.map(name => new Option(name, name)));
+      area.value = attendant ? "Atención" : areas.includes(selected) ? selected : "";
+      help.textContent = responsible ? "El responsable verá los pedidos, insumos y mermas de su área." :
+        attendant ? "Atención puede consultar y usar los insumos de Limpieza y Atención." : "";
+    };
+    role.addEventListener("change", () => update(area.value));
+    update(record.area);
   }
 
   function configureGmail() {
@@ -29,16 +50,25 @@
   function invitePerson(record = {}) {
     const fields = input("email", "Correo de la persona", "email", record.email || "",
       'required maxlength="254" autocomplete="off"') + assignmentFields(record)
-      + '<p class="muted full">Junior’s enviará un enlace de activación y un código de 8 dígitos válido por 24 horas. Al reenviar, el código anterior caduca.</p>';
-    modal(record.email ? "Reenviar invitación" : "Invitar a una persona", fields,
+      + '<p class="muted full">Si la cuenta ya está activa, la persona recibirá un enlace para iniciar sesión. Si está pendiente, se enviará un código nuevo de 6 dígitos válido por 24 horas.</p>';
+    const dialog = modal(record.email ? "Reenviar invitación" : "Invitar a una persona", fields,
       values => run("invite", values, "Invitación enviada por Gmail."), "Enviar invitación");
+    configureAssignment(dialog, record);
+  }
+
+  function resendAccess(person) {
+    modal("Reenviar enlace de acceso",
+      "<p>Enviaremos a <strong>" + h(person.email) + "</strong> un enlace para entrar con su cuenta actual.</p>",
+      () => run("invite", {email: person.email}, "Enlace de acceso reenviado."), "Reenviar enlace");
   }
 
   function editPerson(person) {
     const fields = '<p class="full"><strong>' + h(person.name) + '</strong><br><span class="muted">'
       + h(person.email) + '</span></p>' + assignmentFields(person)
       + select("active", "Estado de la cuenta", [["1", "Activa"], ["0", "Desactivada"]], String(Number(person.active)));
-    modal("Editar cuenta", fields, values => run("user_update", { ...values, id: person.id }, "Cuenta actualizada."));
+    const dialog = modal("Editar cuenta", fields,
+      values => run("user_update", { ...values, id: person.id }, "Cuenta actualizada."));
+    configureAssignment(dialog, person);
   }
 
   function deletePerson(person) {
@@ -53,6 +83,7 @@
       '<strong>' + h(person.name) + '</strong><br><span class="muted">' + h(person.code) + '</span>',
       h(person.email), h(roleNames[person.role] || person.role), h(person.area || "—"),
       badge(person.active ? "Activa" : "Desactivada"), button("Editar", () => editPerson(person))
+        + (smtp.configured && person.active ? " " + button("Reenviar enlace", () => resendAccess(person)) : "")
         + (person.id === S.user.id ? "" : " " + button("Eliminar", () => deletePerson(person)))
     ]);
     const pending = (S.invitations || []).map(record => [
